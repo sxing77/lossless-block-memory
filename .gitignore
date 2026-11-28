@@ -2,8 +2,8 @@
 .lbm/.cache/
 **/.lbm/.cache/
 
-# Compiled binaries
-lbm
-lbm.exe
-dist/
+# Compiled binaries (anchored to repo root so cmd/lbm/ is never ignored)
+/lbm
+/lbm.exe
+/dist/
 *.test
