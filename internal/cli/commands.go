@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -71,6 +72,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdHook(rest, stdin, stdout)
 	case "install-hooks":
 		err = cmdInstallHooks(rest, stdout)
+	case "config":
+		err = cmdConfig(rest, stdout)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q (run `lbm help`)\n", cmd)
 		return 2
@@ -102,11 +105,12 @@ Commands:
   search    Fast SQLite FTS5 search across packs, hot logs, ledger, assets & lookup pins
   recall    Exact lossless decompression by ref_id with --around N neighborhood assembly
   ledger    Append-only task queue & decision log (add | import | next | done | decision | status)
-  sync           Auto-seal hot logs into immutable .zstpack and rebuild local SQLite FTS5 index
+  sync           Auto-seal hot logs into immutable .zstpack and rebuild local SQLite FTS5 index (optional --pull/--push)
   verify         Zero-LLM verification of all ref_ids and file hashes cited in a report
   wrap           Transparent command wrapper (passthrough <= threshold, auto-stash > threshold)
-  hook           Agent lifecycle hook handler (antigravity: SessionStart|PreInvocation|PreToolUse|Stop)
-  install-hooks  Install native lifecycle hooks (e.g. Antigravity .agents/hooks.json)`)
+  hook           Agent lifecycle hook handler (antigravity|codex|claude)
+  install-hooks  Install native lifecycle hooks (antigravity|codex|claude|opencode|all)
+  config         Inspect or point global memory to a decoupled local folder (show | set-global <dir>)`)
 }
 
 type commonFlags struct {
@@ -193,14 +197,26 @@ func cmdInit(args []string, stdout io.Writer) error {
 
 	var rootDir, scope string
 	if isGlobal {
-		gdir, err := vault.DefaultGlobalDir()
-		if err != nil {
-			return err
+		if dir != "" {
+			absDir, err := filepath.Abs(dir)
+			if err != nil {
+				return err
+			}
+			rootDir = absDir
+		} else {
+			gdir, err := vault.DefaultGlobalDir()
+			if err != nil {
+				return err
+			}
+			rootDir = gdir
 		}
-		rootDir = gdir
 		scope = "global"
 		if name == "" {
-			name = "global-brain"
+			if dir != "" {
+				name = filepath.Base(rootDir)
+			} else {
+				name = "global-brain"
+			}
 		}
 	} else {
 		if dir == "" {
@@ -233,7 +249,14 @@ func cmdInit(args []string, stdout io.Writer) error {
 	if _, err := index.Rebuild(v); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "Initialized %s vault %q at %s\n", scope, v.Config.Name, v.RootDir)
+	if isGlobal && dir != "" {
+		if _, err := vault.SetGlobalDir(v.RootDir); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Initialized standalone global memory vault %q at %s (set as active global_dir)\n", v.Config.Name, v.RootDir)
+	} else {
+		fmt.Fprintf(stdout, "Initialized %s vault %q at %s\n", scope, v.Config.Name, v.RootDir)
+	}
 	if withHooks && scope == "project" {
 		hookArgs := []string{"all", "--dir", v.WorkDir, "--portable"}
 		if noInherit {
@@ -1556,9 +1579,13 @@ func cmdLedger(args []string, stdin io.Reader, stdout io.Writer) error {
 func cmdSync(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	var cf commonFlags
-	var forceSeal bool
+	var forceSeal, gitPull, gitPush bool
+	var commitMsg string
 	bindCommonFlags(fs, &cf)
 	fs.BoolVar(&forceSeal, "seal", false, "Force sealing hot JSONL into immutable .zstpack regardless of size")
+	fs.BoolVar(&gitPull, "pull", false, "Run `git pull --rebase` in the vault repository before rebuilding index")
+	fs.BoolVar(&gitPush, "push", false, "Commit and push vault changes to Git remote after syncing")
+	fs.StringVar(&commitMsg, "message", "", "Optional commit message for --push")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
@@ -1566,6 +1593,18 @@ func cmdSync(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+
+	gitWorkDir := v.WorkDir
+	if v.Scope == "global" {
+		gitWorkDir = v.RootDir
+	}
+
+	if gitPull {
+		if err := runGit(gitWorkDir, "pull", "--rebase", "--autostash"); err != nil {
+			return fmt.Errorf("git pull failed in %s: %w", gitWorkDir, err)
+		}
+	}
+
 	sealRes, err := pack.Seal(v.RootDir, v.Config, forceSeal)
 	if err != nil {
 		return err
@@ -1574,10 +1613,37 @@ func cmdSync(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+
+	pushed := false
+	if gitPush {
+		if err := runGit(gitWorkDir, "add", "-A"); err != nil {
+			return fmt.Errorf("git add failed: %w", err)
+		}
+		// Only commit if there are staged changes
+		if err := runGitQuiet(gitWorkDir, "diff", "--cached", "--quiet"); err != nil {
+			msg := commitMsg
+			if msg == "" {
+				msg = fmt.Sprintf("lbm sync (%s @ %s)", v.Config.DeviceID, time.Now().Format("2006-01-02 15:04"))
+			}
+			if err := runGit(gitWorkDir, "commit", "-m", msg); err != nil {
+				return fmt.Errorf("git commit failed: %w", err)
+			}
+			if err := runGit(gitWorkDir, "pull", "--rebase"); err != nil {
+				return fmt.Errorf("git pull --rebase before push failed: %w", err)
+			}
+			if err := runGit(gitWorkDir, "push"); err != nil {
+				return fmt.Errorf("git push failed: %w", err)
+			}
+			pushed = true
+		}
+	}
+
 	if cf.asJSON {
 		return writeJSON(stdout, map[string]any{
-			"seal":  sealRes,
-			"index": stats,
+			"seal":   sealRes,
+			"index":  stats,
+			"pulled": gitPull,
+			"pushed": pushed,
 		})
 	}
 	fmt.Fprintf(stdout, "Synced %q in %dms (packs=%d, hot=%d, ledger=%d, assets=%d, lookup_pins=%d, unreadable=%d",
@@ -1586,8 +1652,94 @@ func cmdSync(args []string, stdout io.Writer) error {
 		ratio := float64(sealRes.RawBytes) / float64(sealRes.PackBytes)
 		fmt.Fprintf(stdout, " | sealed %d pack(s), %.2fx", len(sealRes.CreatedPacks), ratio)
 	}
+	if gitPull {
+		fmt.Fprint(stdout, " | git pulled")
+	}
+	if pushed {
+		fmt.Fprint(stdout, " | git pushed")
+	}
 	fmt.Fprintln(stdout, ")")
 	return nil
+}
+
+func runGit(dir string, args ...string) error {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func runGitQuiet(dir string, args ...string) error {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	return cmd.Run()
+}
+
+// ---------- 12. config ----------
+
+func cmdConfig(args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		args = []string{"show"}
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "show":
+		gdir, err := vault.DefaultGlobalDir()
+		if err != nil {
+			return err
+		}
+		uc, _ := vault.LoadUserConfig()
+		envVal := os.Getenv("LBM_GLOBAL_DIR")
+		source := "default (~/.lbm/global)"
+		if envVal != "" {
+			source = "env $LBM_GLOBAL_DIR"
+		} else if uc.GlobalDir != "" {
+			source = "~/.lbm/config.yaml"
+		}
+		fmt.Fprintf(stdout, "Active global memory folder: %s\n", gdir)
+		fmt.Fprintf(stdout, "Resolved via: %s\n", source)
+		return nil
+
+	case "set-global":
+		fs := flag.NewFlagSet("config set-global", flag.ContinueOnError)
+		var doInit bool
+		var name string
+		fs.BoolVar(&doInit, "init", false, "Initialize the folder as a standalone memory vault if not already initialized")
+		fs.StringVar(&name, "name", "", "Vault name when used with --init")
+		if err := parseFlagsFlexible(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() == 0 {
+			return fmt.Errorf("usage: lbm config set-global <local-memory-dir> [--init] [--name <name>]")
+		}
+		target := fs.Arg(0)
+		absDir, err := vault.SetGlobalDir(target)
+		if err != nil {
+			return err
+		}
+		if doInit {
+			if name == "" {
+				name = filepath.Base(absDir)
+			}
+			v, err := vault.Init(absDir, name, "global", false)
+			if err != nil {
+				return err
+			}
+			_, _ = index.Rebuild(v)
+			fmt.Fprintf(stdout, "Initialized & pointed global memory -> %s\n", absDir)
+			return nil
+		}
+		fmt.Fprintf(stdout, "Pointed global memory -> %s (takes effect immediately across all agents)\n", absDir)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown config subcommand %q (expected show | set-global)", sub)
+	}
 }
 
 // ---------- 11. verify ----------

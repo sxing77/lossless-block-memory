@@ -1,104 +1,137 @@
-# 分块无损压缩 × 智能体超长上下文（Lossless Block Memory）调研笔记
+# Lossless Block Memory (`lbm`)
 
-> 本文档整理自 `ziwei-doushu` 项目中 **53.9 GB → 4.83 GB（11.18x）无损分块压缩 + 毫秒级随机查询** 的工程实践，用于新会话中进一步调研、设计与原型验证「面向智能体的无损外挂长记忆架构」。
+> **跨工具、纯文件、零依赖的智能体无损外挂记忆与工作台引擎**（Go 单文件 ~8.5 MB，Windows / macOS / Linux 三端通用）。
+>
+> 解决多智能体（Antigravity / Codex / Claude Code / OpenCode 等）在长周期任务与海量资料场景下的 **上下文爆炸、设定遗忘、跨工具断片、多机同步冲突** 四大痛点。
 
 ---
 
-## 一、已验证的工程底座（56G → 5G 零失真随机查）
+## 核心特性
 
-在前期的大规模语料工程实践中，我们面临的问题是：77 年（1950–2026）的预计算语料原始 JSONL 体积约 **53.9 GB**，需要托管在 Cloudflare R2（10 GB 免费档）并支持线上低延迟、零失真单条随机查询。
+* **代码与记忆 100% 解耦**：本仓库只存放工具源码，**不包含任何个人或项目记忆**；你的记忆可以独立存放在任意本地文件夹、网盘同步盘（OneDrive / 坚果云 / iCloud / Syncthing）或单独的私有 Git 仓库中。
+* **极轻极速，0 后台烧 Token**：纯 Go 单文件二进制（内置纯 Go Zstd 压缩与纯 Go SQLite FTS5，零 CGO、零常驻服务、零后台 LLM 摘要费）。实测 8,000 份文件 **7x 无损压缩 / 270 ms 建索引 / 2.6 ms 全文检索**。
+* **四层通用原语，防遗忘防膨胀**：
+  * **置顶铁律（`pins/`）**：纯 Markdown，支持 `always`（每次必带 + Token 预算保护）与 `lookup`（千条大术语表/实体表不占窗口，`recall` 时自动匹配附带）及 `supersedes` 规则迭代；
+  * **追加账本（`ledger/`）**：按设备分片的追加式 JSONL（Git 合并 0 冲突），支持任务队列、`depends_on` 依赖调度与跨工具断点接力；
+  * **本地派生索引（`.cache/index.sqlite`）**：放入 `.gitignore`，含中英混合 CJK 分词与 **自动脏检查（Auto-Refresh）**——其他电脑同步来新文件时自动毫秒刷新；
+  * **无损分块冷存（`packs/`）与资产（`assets/`）**：不可变 `.zstpack` + `.blocks.bin` 毫秒 `pread` 解压、`--link-only` 外链原件零重复拷贝、`unreadable` 防静默漏件、`lbm verify` 纯代码秒抓幻觉引用。
+* **多智能体原生无感拦截**：内置 **Antigravity、Codex CLI、Claude Code、OpenCode** 生命周期 Hook/Plugin 适配器（开场自动注入铁律、每轮 2 ms 自动预搜召回、大命令输出超 4 KB 自动无损卸载、回合结束自动脱敏增量归档）。
 
-### 1. 核心架构：确定性寻址 + 分块无损压缩 + 偏移索引 + HTTP Range
+---
 
-```text
-原始数据（53.9 GB JSONL，77 个年度文件）
-  │
-  ▼  每 16 行切为 1 个独立块，Brotli (quality=6) 无损压缩
-产出物（总计 4.83 GB，压缩比 11.18x）：
-  ├── manifest.json          元数据（blockSize=16，各年行数/块数/字节数）
-  ├── year-YYYY.brpack       连续拼接的 Brotli 压缩块
-  └── year-YYYY.blocks.bin   uint32 LE 偏移数组（长度 = 块数 + 1，每块 4 字节，约 2–3 KB/年）
+## 一、快速安装（本机一次部署）
 
-线上查询流程：
-  1. 主键 → 数学公式 O(1) 算出 rowIndex
-  2. blockIndex = Math.floor(rowIndex / 16)
-  3. 查 blocks.bin → 得到精确字节区间 [startByte, endByte]
-  4. HTTP Range GET 拉取单个压缩块（~30–120 KB）
-  5. 内存 brotliDecompressSync（~5 ms）解压出 16 行，取 rowIndex % 16 并校验主键
-  6. 解压块写入 64-slot 内存 LRU 缓存（二次命中 < 0.1 ms）
+### Windows (PowerShell)
+```powershell
+git clone https://github.com/sxing77/lossless-block-memory.git
+cd lossless-block-memory
+.\install.ps1 -Rebuild
 ```
 
-### 2. 关键实测指标
-
-| 指标 | 实测值 |
-|---|---|
-| 原始体积 | 53,956.1 MB（约 53.9 GB） |
-| 压缩后体积 | 4,825.6 MB（约 4.83 GB） |
-| 压缩算法与倍率 | Brotli (level 6)，**11.18x** 无损 |
-| 失真率 | **0%**（随机抽检边界行字节级 100% 还原） |
-| 单次远程读取量 | 1 个块（约 30–120 KB，而非下载整年 ~60 MB 或全量 4.8 GB） |
-| 内存解压耗时 | ~5 ms（冷块）；< 0.1 ms（LRU 命中） |
-| 参考实现 | 分块打包脚本与 Range Reader 原型 |
-
----
-
-## 二、向「智能体超长上下文」迁移的核心思路
-
-### 1. 先明确边界：它不能做什么，能做什么
-- **不能直接扩大 LLM 上下文窗口**：Brotli/Zstd 压缩的是**存储与传输字节**，大模型无法直接读取压缩二进制流，解压送入模型时 Token 数不变。
-- **核心差异**：紫微数据集是**强结构化、可数学 O(1) 寻址**的；而智能体上下文（对话轮次、工具返回、代码变更、文档片段）是**非结构化、按语义/时间/实体检索**的。
-- **真正解决的痛点**：当前 Agent 做长上下文压缩（如 Summary Compaction / 滑动窗口）最大的问题是 **「摘要失真」**——一旦历史被概括，精确报错栈、原话、配置参数、代码 diff 就永久丢失。
-
-### 2. 目标架构：分层无损外挂记忆（Lossless External Memory）
-
-把「分块无损冷存 + 极小偏移索引 + 按需回源」升级为面向 Agent 的三层结构：
-
-```text
-┌────────────────────────────────────────────────────────────────┐
-│ Layer 1: 活跃工作上下文（LLM Context Window，极省 Token）         │
-│   - 当前任务窗口（最近 N 轮原文）                                 │
-│   - 轻量记忆目录（每块 1–2 句摘要 + 实体标签 + 唯一锚点 ref_id）   │
-└───────────────────────────────┬────────────────────────────────┘
-                                │ Agent 发现需要精确细节时调用工具
-                                │ recall(ref_id) / search_memory(query)
-                                ▼
-┌────────────────────────────────────────────────────────────────┐
-│ Layer 2: 双模态检索索引（轻量常驻 / 本地 SQLite / 向量 + BM25）    │
-│   - 语义/关键词索引：query → 候选 ref_id 列表                     │
-│   - 偏移索引（类似 blocks.bin）：ref_id → (pack, start, end)     │
-└───────────────────────────────┬────────────────────────────────┘
-                                │ 本地 pread / 远端 HTTP Range
-                                ▼
-┌────────────────────────────────────────────────────────────────┐
-│ Layer 3: 分块无损原文冷存（*.zstpack / *.brpack）                 │
-│   - 按固定轮次或字节阈值分块（如每 8–16 轮或每 16–32 KB 一块）      │
-│   - Zstd / Brotli 无损压缩（对话与 JSON 工具输出通常可压 8–15x）    │
-│   - 100% 保留原始对话、工具输出、代码片段、报错栈                  │
-└────────────────────────────────────────────────────────────────┘
+### macOS / Linux
+```bash
+git clone https://github.com/sxing77/lossless-block-memory.git
+cd lossless-block-memory
+chmod +x install.sh && ./install.sh
 ```
 
-### 3. 适用场景与局限
-- **高度适用**：
-  - 跨天/跨周的长期个人助理、研发协作 Agent；
-  - 工具调用频繁、产生海量 JSON/日志的自动化 Agent（把大工具输出直接落冷存，上下文只留摘要 + `ref_id`）；
-  - 客服、金融、法务、医疗等**严禁编造或丢失历史原话**的审计型 Agent；
-  - 低成本多用户云端历史归档（对象存储 R2/S3 + Range 读取，几乎零数据库存储费）。
-- **不适用**：
-  - 需要 LLM 在单次前向推理中**同时对百万字全文做全局交叉注意力分析**的任务（仍需原生超长上下文或 Map-Reduce 分段扫描）。
+安装脚本会自动完成：
+1. 编译零依赖单文件 `lbm` 并安装到用户目录加入 `PATH`（Windows 为 `%LOCALAPPDATA%\lbm\lbm.exe`，macOS/Linux 为 `~/.local/bin/lbm`）；
+2. 初始化默认个人总脑；
+3. 为本机已有的 **Antigravity / Codex / Claude Code / OpenCode** 写入全局无感钩子（写入本机绝对路径，无需重启客户端即可生效）。
+
+> 如只需安装二进制、暂不配置全局 Hook，可加 `-SkipGlobalHooks`（Windows）或 `--skip-global-hooks`（macOS/Linux）。
 
 ---
 
-## 三、新会话可重点调研与讨论的问题清单
+## 二、记忆存储解耦配置（强烈推荐）
 
-1. **压缩算法选型（Brotli vs Zstd + 自定义字典）**
-   - 在线写入场景下，Agent 记忆是**增量追加**的：Zstd 的压缩速度远快于 Brotli，且支持训练领域字典（Dictionary Compression），小块（4–16 KB）压缩率极高、解压微秒级。
-2. **分块策略（Chunking）**
-   - 按固定轮次（Turn）、按语义主题（Topic Boundary）、还是按工具调用事件（Tool Output Offloading）切块？
-   - 增量追加如何设计：写满一块封块（Immutable Block）还是双写 WAL + 后台合并压缩？
-3. **索引与召回设计（替代数学公式）**
-   - 混合检索：轻量目录直放 Prompt（类文件系统/TOC） + SQLite FTS5（BM25 精确词） + 向量检索（语义），如何控制召回精度与延迟？
-   - 多级摘要树（Hierarchical Summary Tree）：当目录本身也超长时，如何按 Session → Day → Week 折叠并保持叶子节点可无损回溯？
-4. **对标现有开源方案与差异化定位**
-   - 对比 MemGPT / Letta、Mem0、Zep / Graphiti、Claude Code Context Compaction、SQLite + FTS5 文件化记忆，明确本方案的独特优势（**零失真归档 + 极低存储成本 + 对象存储原生兼容 + 可打包为独立 Skill / MCP 工具**）。
-5. **最小可行原型（MVP）形态**
-   - 是否做成标准 **MCP Server / Agent Skill**（提供 `archive_turn`、`search_memory`、`recall_exact` 三个核心工具），直接在日常多会话研发中实测 Token 节省率与回忆准确率？
+`lbm` 支持 **个人总脑（Global Brain）** 和 **项目子脑（Project Brain）** 两层隔离，你可以随时把记忆存到完全独立的文件夹或私有 Git 仓库里，跟当前工具仓库彻底分开。
+
+### 方式 A：新建一个独立的记忆项目 / 私有仓库（推荐用于多台电脑同步）
+你可以单独建一个文件夹（或新建一个私有 GitHub/Gitee 仓库、网盘同步文件夹）专门存放记忆：
+
+```bash
+# 1. 在指定目录初始化独立记忆库，并自动将其设为当前生效的全局记忆目录
+lbm init --global --dir /path/to/my-memory-repo --name my-brain
+
+# 2.（可选）将其初始化为独立私有 Git 仓库用于多机同步
+#    目录内已自动生成 .gitignore，会忽略本地派生缓存 .cache/，保证 0 二进制冲突
+cd /path/to/my-memory-repo
+git init -b main
+git remote add origin <你的私有记忆仓库地址>
+git add . && git commit -m "init memory vault" && git push -u origin main
+```
+
+### 方式 B：指向已有的本地记忆文件夹（换电脑拉完记忆仓库后执行一次）
+另一台电脑把你的私有记忆仓库 `git clone` 下来（或网盘同步盘就绪后），只需指向该本地目录即可**立即生效（无需重启智能体）**：
+
+```bash
+# 指向已有本地记忆目录（写入 ~/.lbm/config.yaml，立即对所有智能体生效）
+lbm config set-global /path/to/my-memory-repo
+
+# 如目录尚未初始化，可顺手加 --init
+lbm config set-global /path/to/my-memory-repo --init
+
+# 查看当前指向的本地记忆目录及解析来源
+lbm config show
+```
+
+> **解析优先级**：环境变量 `LBM_GLOBAL_DIR` > `~/.lbm/config.yaml`（`lbm config set-global` 设置） > 默认 `~/.lbm/global`。
+>
+> **多机同步零操作**：无论是通过网盘同步盘（OneDrive / 坚果云 / iCloud / Syncthing）同步，还是通过 `lbm sync --pull` / `lbm sync --push` 走私有 Git 仓库同步，只要其他电脑同步过来新的分片文件或压缩包，`lbm` 都会在查询前自动检测变动并毫秒级刷新本地索引。
+
+### 方式 C：为单个业务项目建独立「项目子脑」（团队共享 / 专项隔离）
+如果你希望某个具体工作项目（如代码库、千表分级、财务归档、长篇翻译）拥有独立记忆库：
+
+```bash
+cd /path/to/your-work-project
+
+# 初始化项目子脑（生成 .lbm/、AGENTS.md、.lbm/SKILL.md）
+# 如需同时生成可提交 Git 的便携版多智能体项目级钩子，加上 --with-hooks
+# 如为团队共享项目、不想混入个人总脑，加上 --no-inherit
+lbm init --name your-work-project --no-inherit --with-hooks
+```
+
+---
+
+## 三、常用命令速查
+
+| 命令 | 作用 | 常用示例 |
+|---|---|---|
+| `lbm config` | 查看或修改本机指向的全局记忆目录 | `lbm config show` / `lbm config set-global <dir>` |
+| `lbm init` | 初始化项目子脑或独立全局记忆库 | `lbm init --global --dir <dir>` / `lbm init --with-hooks` |
+| `lbm brief` | 输出置顶铁律 + 进度 + 记忆地图 | `lbm brief` / `lbm brief --project-only` |
+| `lbm pin` | 管理置顶铁律（`always` / `lookup` / `supersede`） | `lbm pin add --file 00-rules.md "规则内容"` |
+| `lbm ingest` | 导入文本、目录、JSONL 批量数据或资产（支持 `--link-only`） | `lbm ingest ./docs --type doc --seal` |
+| `lbm stash` | 管道卸载超长命令输出，仅回显头尾摘要 + `ref_id` | `cmd \| lbm stash --tag log` |
+| `lbm tree` | 按目录/会话层级鸟瞰记忆库结构 | `lbm tree` / `lbm tree --depth 2` |
+| `lbm search` | 毫秒级统一检索（原文/账本/资产/路径/大词典） | `lbm search "关键词" --speaker 成员甲 --type chat` |
+| `lbm recall` | 毫秒解压精确原文，支持邻域跨块拼凑与自动附带术语 | `lbm recall <ref_id...> --around 3` |
+| `lbm ledger` | 通用任务账本与跨工具接力（支持 `depends_on`） | `lbm ledger next --limit 15 --with-content` |
+| `lbm sync` | 封块压缩 + 重建索引（可选 `--pull` / `--push` 同步 Git） | `lbm sync --seal` / `lbm sync --pull` / `lbm sync --push` |
+| `lbm verify` | 纯代码级验真：核验交付文档中的所有 `ref_id` 与文件哈希 | `lbm verify ./report.md` |
+| `lbm install-hooks` | 安装/更新智能体无感钩子 | `lbm install-hooks all --global` |
+
+---
+
+## 四、目录结构（记忆文件夹内部）
+
+```text
+<你的独立记忆文件夹>/（或 <项目目录>/.lbm/）
+├── lbm.yaml          # 仓库配置
+├── .gitignore        # 自动忽略 .cache/ 与 local/，防止二进制冲突
+├── pins/             # [可同步] 置顶铁律与大术语表（纯 Markdown）
+├── ledger/           # [可同步] 按设备分片的追加式任务/决策账本（0 冲突）
+├── hot/              # [可同步] 热区未封块原文（满阈值自动封入 packs/）
+├── packs/            # [可同步] 不可变 .zstpack + .blocks.bin + manifest.json
+├── assets/           # [可同步] 原件（copy 去重或 --link-only 外链）+ 侧车 JSON
+└── .cache/           # [忽略同步] 本地派生 SQLite FTS5 索引（随时自动重建）
+```
+
+---
+
+## 五、相关文档
+
+* 完整系统架构与协议设计：[DESIGN.md](./DESIGN.md)
+* 早期立项调研与分块压缩实测笔记：[docs/RESEARCH.md](./docs/RESEARCH.md)

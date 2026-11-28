@@ -336,6 +336,8 @@ INSERT OR REPLACE INTO chunks (
 	if err := tx.Commit(); err != nil {
 		return RebuildStats{}, err
 	}
+	now := time.Now()
+	_ = os.Chtimes(filepath.Join(cacheDir, IndexDBName), now, now)
 	stats.DurationMs = time.Since(start).Milliseconds()
 	return stats, nil
 }
@@ -382,15 +384,50 @@ func truncatePreview(s string, maxRunes int) string {
 	return string(runes[:maxRunes]) + "..."
 }
 
-// EnsureIndex opens index.sqlite, rebuilding automatically if it doesn't exist yet.
+// EnsureIndex opens index.sqlite, automatically rebuilding if missing OR if any source file
+// (pins/, hot/, ledger/, packs/, assets/sidecars/) was modified more recently than index.sqlite
+// (e.g., synced from another computer via cloud drive or git pull).
 func EnsureIndex(v *vault.Vault) (*sql.DB, error) {
 	dbPath := filepath.Join(v.RootDir, ".cache", IndexDBName)
-	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+	info, err := os.Stat(dbPath)
+	if os.IsNotExist(err) {
+		if _, err := Rebuild(v); err != nil {
+			return nil, err
+		}
+		return Open(v)
+	}
+	if err == nil && isVaultNewerThan(v.RootDir, info.ModTime()) {
 		if _, err := Rebuild(v); err != nil {
 			return nil, err
 		}
 	}
 	return Open(v)
+}
+
+func isVaultNewerThan(rootDir string, dbModTime time.Time) bool {
+	dirs := []string{
+		"pins",
+		"hot",
+		"ledger",
+		"packs",
+		filepath.Join("assets", "sidecars"),
+	}
+	for _, rel := range dirs {
+		full := filepath.Join(rootDir, rel)
+		entries, err := os.ReadDir(full)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if info, err := e.Info(); err == nil && info.ModTime().After(dbModTime) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // AppendHotRecords incrementally inserts newly appended hot records into index.sqlite
@@ -463,7 +500,12 @@ INSERT OR REPLACE INTO chunks (
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	now := time.Now()
+	_ = os.Chtimes(filepath.Join(v.RootDir, ".cache", IndexDBName), now, now)
+	return nil
 }
 
 // MemoryMapInfo holds compact aggregate stats for `lbm brief`.

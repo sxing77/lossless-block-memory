@@ -23,10 +23,74 @@ type Vault struct {
 	Config  model.Config
 }
 
-// DefaultGlobalDir returns $LBM_GLOBAL_DIR or ~/.lbm/global.
+// UserConfig represents ~/.lbm/config.yaml (stores local pointer to decoupled global memory folder).
+type UserConfig struct {
+	GlobalDir string `yaml:"global_dir,omitempty"`
+}
+
+func userConfigPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".lbm", "config.yaml"), nil
+}
+
+// LoadUserConfig reads ~/.lbm/config.yaml if present.
+func LoadUserConfig() (UserConfig, error) {
+	p, err := userConfigPath()
+	if err != nil {
+		return UserConfig{}, err
+	}
+	data, err := os.ReadFile(p)
+	if os.IsNotExist(err) {
+		return UserConfig{}, nil
+	}
+	if err != nil {
+		return UserConfig{}, err
+	}
+	var uc UserConfig
+	if err := yaml.Unmarshal(data, &uc); err != nil {
+		return UserConfig{}, err
+	}
+	return uc, nil
+}
+
+// SetGlobalDir persists the decoupled global memory folder path in ~/.lbm/config.yaml.
+func SetGlobalDir(dir string) (string, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	p, err := userConfigPath()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return "", err
+	}
+	uc, _ := LoadUserConfig()
+	uc.GlobalDir = absDir
+	data, err := yaml.Marshal(&uc)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		return "", err
+	}
+	return absDir, nil
+}
+
+// DefaultGlobalDir resolves global memory folder in priority order:
+// 1. $LBM_GLOBAL_DIR environment variable
+// 2. ~/.lbm/config.yaml (global_dir)
+// 3. ~/.lbm/global (default)
 func DefaultGlobalDir() (string, error) {
 	if env := strings.TrimSpace(os.Getenv("LBM_GLOBAL_DIR")); env != "" {
 		return filepath.Abs(env)
+	}
+	if uc, err := LoadUserConfig(); err == nil && strings.TrimSpace(uc.GlobalDir) != "" {
+		return filepath.Abs(strings.TrimSpace(uc.GlobalDir))
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
