@@ -1,0 +1,283 @@
+package index
+
+import (
+	"database/sql"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/lossless-block-memory/lbm/internal/tokenizer"
+	"github.com/lossless-block-memory/lbm/internal/vault"
+)
+
+type SearchOptions struct {
+	Query       string
+	RawFTSQuery string   // optional pre-built FTS5 MATCH expression (bypasses BuildFTSQuery)
+	Filter      string   // optional secondary FTS query (ANDed with Query)
+	Types      []string // source_type filter (e.g. chat, book, table, asset, ledger, decision, pin)
+	Speakers   []string // speakers filter (matches if any or all; we match ANY speaker listed if comma-separated, or exact substring)
+	Tags       []string // tag filter
+	Status     string   // ok | unreadable | "" (all)
+	Session    string   // session_id prefix/exact filter
+	SinceTS    int64
+	UntilTS    int64
+	Limit      int
+	Clustered  bool
+}
+
+type SearchHit struct {
+	RefID         string  `json:"ref_id"`
+	Kind          string  `json:"kind"`
+	TS            int64   `json:"ts"`
+	SourceType    string  `json:"source_type"`
+	SourcePath    string  `json:"source_path,omitempty"`
+	Locator       string  `json:"locator,omitempty"`
+	ExtractMethod string  `json:"extract_method,omitempty"`
+	ExtractConf   float64 `json:"extract_conf,omitempty"`
+	Status        string  `json:"status"`
+	FailReason    string  `json:"fail_reason,omitempty"`
+	SessionID     string  `json:"session_id,omitempty"`
+	Seq           int     `json:"seq"`
+	Speakers      string  `json:"speakers,omitempty"`
+	Tags          string  `json:"tags,omitempty"`
+	Summary       string  `json:"summary,omitempty"`
+	Preview       string  `json:"preview,omitempty"`
+	Score         float64 `json:"score,omitempty"`
+}
+
+// SearchCluster groups hits by session + date window for compact token-saving output.
+type SearchCluster struct {
+	Key       string      `json:"key"`
+	DateLabel string      `json:"date_label"`
+	SessionID string      `json:"session_id"`
+	Hits      []SearchHit `json:"hits"`
+}
+
+type SearchResult struct {
+	TotalHits int             `json:"total_hits"`
+	Hits      []SearchHit     `json:"hits"`
+	Clusters  []SearchCluster `json:"clusters,omitempty"`
+}
+
+func Search(v *vault.Vault, opts SearchOptions) (SearchResult, error) {
+	db, err := EnsureIndex(v)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	defer db.Close()
+
+	if opts.Limit <= 0 {
+		opts.Limit = 30
+	}
+
+	var ftsParts []string
+	if strings.TrimSpace(opts.RawFTSQuery) != "" {
+		ftsParts = append(ftsParts, "("+opts.RawFTSQuery+")")
+	} else if q := tokenizer.BuildFTSQuery(opts.Query); q != "" {
+		ftsParts = append(ftsParts, "("+q+")")
+	}
+	if fq := tokenizer.BuildFTSQuery(opts.Filter); fq != "" {
+		ftsParts = append(ftsParts, "("+fq+")")
+	}
+	ftsExpr := strings.Join(ftsParts, " AND ")
+
+	var where []string
+	var args []any
+
+	useFTS := ftsExpr != ""
+	var sqlQuery string
+	if useFTS {
+		where = append(where, "chunks_fts MATCH ?")
+		args = append(args, ftsExpr)
+	}
+
+	if len(opts.Types) > 0 {
+		ph := make([]string, len(opts.Types))
+		for i, t := range opts.Types {
+			ph[i] = "?"
+			args = append(args, strings.TrimSpace(t))
+		}
+		where = append(where, "c.source_type IN ("+strings.Join(ph, ",")+")")
+	}
+
+	if opts.Status != "" {
+		where = append(where, "c.status = ?")
+		args = append(args, opts.Status)
+	}
+
+	if opts.Session != "" {
+		where = append(where, "c.session_id LIKE ?")
+		args = append(args, opts.Session+"%")
+	}
+
+	if opts.SinceTS > 0 {
+		where = append(where, "c.ts >= ?")
+		args = append(args, opts.SinceTS)
+	}
+	if opts.UntilTS > 0 {
+		where = append(where, "c.ts <= ?")
+		args = append(args, opts.UntilTS)
+	}
+
+	// Speakers filter: match if ANY provided speaker appears in c.speakers (case-insensitive)
+	if len(opts.Speakers) > 0 {
+		var spConds []string
+		for _, sp := range opts.Speakers {
+			s := strings.TrimSpace(sp)
+			if s == "" {
+				continue
+			}
+			spConds = append(spConds, "LOWER(c.speakers) LIKE LOWER(?)")
+			args = append(args, "%"+s+"%")
+		}
+		if len(spConds) > 0 {
+			where = append(where, "("+strings.Join(spConds, " OR ")+")")
+		}
+	}
+
+	// Tags filter: match if ANY provided tag appears in c.tags (or status matches e.g. unreadable)
+	if len(opts.Tags) > 0 {
+		var tgConds []string
+		for _, tg := range opts.Tags {
+			t := strings.TrimSpace(tg)
+			if t == "" {
+				continue
+			}
+			if strings.EqualFold(t, "unreadable") {
+				tgConds = append(tgConds, "(c.status = 'unreadable' OR LOWER(c.tags) LIKE LOWER(?))")
+				args = append(args, "%"+t+"%")
+			} else {
+				tgConds = append(tgConds, "LOWER(c.tags) LIKE LOWER(?)")
+				args = append(args, "%"+t+"%")
+			}
+		}
+		if len(tgConds) > 0 {
+			where = append(where, "("+strings.Join(tgConds, " OR ")+")")
+		}
+	}
+
+	whereClause := ""
+	if len(where) > 0 {
+		whereClause = "WHERE " + strings.Join(where, " AND ")
+	}
+
+	if useFTS {
+		sqlQuery = fmt.Sprintf(`
+SELECT c.ref_id, c.kind, c.ts, c.source_type, c.source_path, c.locator,
+       c.extract_method, c.extract_conf, c.status, c.fail_reason,
+       c.session_id, c.seq, c.speakers, c.tags, c.summary, c.preview,
+       bm25(chunks_fts) AS score
+FROM chunks_fts
+JOIN chunks c ON c.ref_id = chunks_fts.ref_id
+%s
+ORDER BY score ASC, c.ts DESC
+LIMIT ?`, whereClause)
+	} else {
+		sqlQuery = fmt.Sprintf(`
+SELECT c.ref_id, c.kind, c.ts, c.source_type, c.source_path, c.locator,
+       c.extract_method, c.extract_conf, c.status, c.fail_reason,
+       c.session_id, c.seq, c.speakers, c.tags, c.summary, c.preview,
+       0.0 AS score
+FROM chunks c
+%s
+ORDER BY c.ts DESC, c.ref_id ASC
+LIMIT ?`, whereClause)
+	}
+	args = append(args, opts.Limit)
+
+	rows, err := db.Query(sqlQuery, args...)
+	if err != nil {
+		return SearchResult{}, fmt.Errorf("search query failed: %w", err)
+	}
+	defer rows.Close()
+
+	hits, err := scanHits(rows)
+	if err != nil {
+		return SearchResult{}, err
+	}
+
+	res := SearchResult{
+		TotalHits: len(hits),
+		Hits:      hits,
+	}
+	if opts.Clustered {
+		res.Clusters = clusterHits(hits)
+	}
+	return res, nil
+}
+
+func scanHits(rows *sql.Rows) ([]SearchHit, error) {
+	var hits []SearchHit
+	for rows.Next() {
+		var h SearchHit
+		if err := rows.Scan(
+			&h.RefID, &h.Kind, &h.TS, &h.SourceType, &h.SourcePath, &h.Locator,
+			&h.ExtractMethod, &h.ExtractConf, &h.Status, &h.FailReason,
+			&h.SessionID, &h.Seq, &h.Speakers, &h.Tags, &h.Summary, &h.Preview,
+			&h.Score,
+		); err != nil {
+			return nil, err
+		}
+		hits = append(hits, h)
+	}
+	return hits, rows.Err()
+}
+
+func clusterHits(hits []SearchHit) []SearchCluster {
+	if len(hits) == 0 {
+		return nil
+	}
+	clusterMap := make(map[string]*SearchCluster)
+	var keys []string
+
+	for _, h := range hits {
+		dateLabel := "undated"
+		if h.TS > 0 {
+			dateLabel = time.Unix(h.TS, 0).Format("2006-01-02")
+		}
+		sid := h.SessionID
+		if sid == "" {
+			sid = h.SourcePath
+		}
+		if sid == "" {
+			sid = h.SourceType
+		}
+		key := dateLabel + " | " + sid
+		c, ok := clusterMap[key]
+		if !ok {
+			c = &SearchCluster{
+				Key:       key,
+				DateLabel: dateLabel,
+				SessionID: sid,
+			}
+			clusterMap[key] = c
+			keys = append(keys, key)
+		}
+		c.Hits = append(c.Hits, h)
+	}
+
+	// Sort clusters chronologically (undated last)
+	sort.Slice(keys, func(i, j int) bool {
+		if clusterMap[keys[i]].DateLabel == "undated" && clusterMap[keys[j]].DateLabel != "undated" {
+			return false
+		}
+		if clusterMap[keys[i]].DateLabel != "undated" && clusterMap[keys[j]].DateLabel == "undated" {
+			return true
+		}
+		return keys[i] < keys[j]
+	})
+
+	out := make([]SearchCluster, 0, len(keys))
+	for _, k := range keys {
+		c := clusterMap[k]
+		sort.Slice(c.Hits, func(i, j int) bool {
+			if c.Hits[i].TS != c.Hits[j].TS {
+				return c.Hits[i].TS < c.Hits[j].TS
+			}
+			return c.Hits[i].Seq < c.Hits[j].Seq
+		})
+		out = append(out, *c)
+	}
+	return out
+}

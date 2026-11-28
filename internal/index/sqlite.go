@@ -1,0 +1,565 @@
+package index
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/lossless-block-memory/lbm/internal/model"
+	"github.com/lossless-block-memory/lbm/internal/pack"
+	"github.com/lossless-block-memory/lbm/internal/tokenizer"
+	"github.com/lossless-block-memory/lbm/internal/vault"
+	_ "modernc.org/sqlite"
+)
+
+const IndexDBName = "index.sqlite"
+
+// DBPath returns the path to .cache/index.sqlite inside a vault.
+func DBPath(v *VaultAlias) string {
+	return filepath.Join(v.RootDir, ".cache", IndexDBName)
+}
+
+type VaultAlias = vault.Vault
+
+// Open opens (and ensures schema on) the derived SQLite FTS5 index database.
+func Open(v *vault.Vault) (*sql.DB, error) {
+	cacheDir := filepath.Join(v.RootDir, ".cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return nil, err
+	}
+	dbPath := filepath.Join(cacheDir, IndexDBName)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", filepath.ToSlash(dbPath))
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := initSchema(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func initSchema(db *sql.DB) error {
+	schema := `
+CREATE TABLE IF NOT EXISTS chunks (
+    ref_id         TEXT PRIMARY KEY,
+    kind           TEXT NOT NULL,
+    pack_file      TEXT NOT NULL,
+    block_idx      INTEGER NOT NULL,
+    item_idx       INTEGER NOT NULL,
+    ts             INTEGER DEFAULT 0,
+    source_type    TEXT DEFAULT '',
+    source_path    TEXT DEFAULT '',
+    locator        TEXT DEFAULT '',
+    extract_method TEXT DEFAULT '',
+    extract_conf   REAL DEFAULT 1.0,
+    status         TEXT DEFAULT 'ok',
+    fail_reason    TEXT DEFAULT '',
+    session_id     TEXT DEFAULT '',
+    seq            INTEGER DEFAULT 0,
+    speakers       TEXT DEFAULT '',
+    tags           TEXT DEFAULT '',
+    summary        TEXT DEFAULT '',
+    content_sha256 TEXT DEFAULT '',
+    preview        TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_chunks_session_seq ON chunks(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_chunks_ts ON chunks(ts);
+CREATE INDEX IF NOT EXISTS idx_chunks_type ON chunks(source_type);
+CREATE INDEX IF NOT EXISTS idx_chunks_status ON chunks(status);
+CREATE INDEX IF NOT EXISTS idx_chunks_kind ON chunks(kind);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    ref_id UNINDEXED,
+    tokens,
+    tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS meta_kv (
+    k TEXT PRIMARY KEY,
+    v TEXT
+);
+`
+	_, err := db.Exec(schema)
+	return err
+}
+
+// RebuildStats summarizes a full index rebuild.
+type RebuildStats struct {
+	PackItems   int
+	HotItems    int
+	LedgerItems int
+	AssetItems  int
+	PinItems    int
+	Unreadable  int
+	DurationMs  int64
+}
+
+// Rebuild reconstructs .cache/index.sqlite cleanly from all source-of-truth files in the vault.
+func Rebuild(v *vault.Vault) (RebuildStats, error) {
+	start := time.Now()
+	cacheDir := filepath.Join(v.RootDir, ".cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return RebuildStats{}, err
+	}
+
+	// Rebuild cleanly in-place inside a single transaction (fast and Windows file-lock friendly)
+	db, err := Open(v)
+	if err != nil {
+		return RebuildStats{}, err
+	}
+	defer db.Close()
+
+	tx, err := db.Begin()
+	if err != nil {
+		return RebuildStats{}, err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`DELETE FROM chunks; DELETE FROM chunks_fts;`); err != nil {
+		return RebuildStats{}, err
+	}
+
+	stmtChunk, err := tx.Prepare(`
+INSERT OR REPLACE INTO chunks (
+    ref_id, kind, pack_file, block_idx, item_idx, ts, source_type, source_path,
+    locator, extract_method, extract_conf, status, fail_reason, session_id, seq,
+    speakers, tags, summary, content_sha256, preview
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return RebuildStats{}, err
+	}
+	defer stmtChunk.Close()
+
+	stmtFTS, err := tx.Prepare(`INSERT INTO chunks_fts (ref_id, tokens) VALUES (?, ?)`)
+	if err != nil {
+		return RebuildStats{}, err
+	}
+	defer stmtFTS.Close()
+
+	var stats RebuildStats
+
+	insertRow := func(
+		refID, kind, packFile string, blockIdx, itemIdx int,
+		ts int64, sourceType, sourcePath, locator, method string, conf float64,
+		status, failReason, sessionID string, seq int,
+		speakers, tags, summary, sha, preview, indexText string,
+	) error {
+		if status == "" {
+			status = "ok"
+		}
+		if status == "unreadable" {
+			stats.Unreadable++
+		}
+		if _, err := stmtChunk.Exec(
+			refID, kind, packFile, blockIdx, itemIdx, ts, sourceType, sourcePath,
+			locator, method, conf, status, failReason, sessionID, seq,
+			speakers, tags, summary, sha, preview,
+		); err != nil {
+			return err
+		}
+		toks := tokenizer.TokenizeForIndex(indexText)
+		if _, err := stmtFTS.Exec(refID, toks); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	// 1. Sealed packs/*.zstpack
+	manifest, err := pack.LoadManifest(v.RootDir)
+	if err != nil {
+		return RebuildStats{}, err
+	}
+	reader, err := pack.NewLocalReader(v.RootDir, 32)
+	if err != nil {
+		return RebuildStats{}, err
+	}
+	defer reader.Close()
+
+	for _, pe := range manifest.Packs {
+		err := reader.IterPack(pe.PackFile, func(blockIdx, itemIdx int, rec model.Record) error {
+			stats.PackItems++
+			return insertRecord(insertRow, "pack", pe.PackFile, blockIdx, itemIdx, rec)
+		})
+		if err != nil {
+			return RebuildStats{}, fmt.Errorf("index pack %s: %w", pe.PackFile, err)
+		}
+	}
+
+	// 2. Unsealed hot/*.jsonl
+	hotDir := filepath.Join(v.RootDir, "hot")
+	if entries, err := os.ReadDir(hotDir); err == nil {
+		var names []string
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			rel := filepath.ToSlash(filepath.Join("hot", name))
+			recs, err := pack.ReadHotFile(filepath.Join(hotDir, name))
+			if err != nil {
+				return RebuildStats{}, err
+			}
+			for i, rec := range recs {
+				stats.HotItems++
+				if err := insertRecord(insertRow, "hot", rel, -1, i, rec); err != nil {
+					return RebuildStats{}, err
+				}
+			}
+		}
+	}
+
+	// 3. Ledger events (decisions + task results/notes)
+	ledgerEvents, err := vault.LoadAllLedgerEvents(v)
+	if err != nil {
+		return RebuildStats{}, err
+	}
+	for _, lfe := range ledgerEvents {
+		ev := lfe.Event
+		if ev.Kind == "task" && ev.Status == "pending" && ev.Summary == "" && ev.Note == "" && len(ev.Payload) == 0 {
+			// Skip bare pending stubs if they carry no extra text beyond task_id/title; still index if title exists
+			if ev.Title == "" {
+				continue
+			}
+		}
+		payloadText := ""
+		if len(ev.Payload) > 0 {
+			if b, err := json.Marshal(ev.Payload); err == nil {
+				payloadText = string(b)
+			}
+		}
+		summary := ev.Summary
+		if summary == "" {
+			if ev.TaskID != "" {
+				summary = fmt.Sprintf("[%s:%s] %s %s", ev.TaskID, ev.Status, ev.Title, ev.Note)
+			} else {
+				summary = ev.Note
+			}
+		}
+		summary = strings.TrimSpace(summary)
+		indexText := strings.Join([]string{
+			ev.TaskID, ev.Title, ev.Status, ev.Agent, ev.Summary, ev.Note, payloadText,
+			strings.Join(ev.RefIDs, " "),
+		}, " ")
+		stype := "ledger"
+		if ev.Kind == "decision" {
+			stype = "decision"
+		}
+		stats.LedgerItems++
+		if err := insertRow(
+			ev.ID, "ledger", lfe.RelFile, -1, lfe.ItemIdx,
+			ev.TS, stype, lfe.RelFile, ev.TaskID, "manual", 1.0,
+			"ok", "", "ledger/"+ev.Kind, lfe.ItemIdx,
+			ev.Agent, ev.Kind+","+ev.Status, truncatePreview(summary, 160), "",
+			truncatePreview(strings.TrimSpace(summary+" "+payloadText), 240),
+			indexText,
+		); err != nil {
+			return RebuildStats{}, err
+		}
+	}
+
+	// 4. Assets sidecars
+	assets, err := vault.LoadAllAssets(v)
+	if err != nil {
+		return RebuildStats{}, err
+	}
+	for i, sc := range assets {
+		summary := sc.Description
+		if summary == "" {
+			summary = sc.FileName
+		}
+		if sc.Status == "unreadable" && sc.FailReason != "" {
+			summary = fmt.Sprintf("[UNREADABLE] %s (%s)", sc.FileName, sc.FailReason)
+		}
+		indexText := strings.Join([]string{
+			sc.SourcePath, sc.FileName, sc.Description, sc.Prompt, sc.OCRText,
+			strings.Join(sc.Tags, " "), sc.FailReason,
+		}, " ")
+		preview := strings.TrimSpace(sc.Description)
+		if preview == "" {
+			preview = truncatePreview(sc.OCRText, 200)
+		}
+		if preview == "" {
+			preview = sc.SourcePath
+		}
+		stats.AssetItems++
+		if err := insertRow(
+			sc.RefID, "asset", filepath.ToSlash(filepath.Join("assets", "sidecars", sc.SHA256+".json")), -1, i,
+			sc.CreatedAt, "asset", sc.SourcePath, sc.MediaType, sc.ExtractMethod, sc.ExtractConf,
+			sc.Status, sc.FailReason, filepath.ToSlash(filepath.Dir(sc.SourcePath)), i,
+			"", strings.Join(sc.Tags, ","), truncatePreview(summary, 160), sc.SHA256,
+			truncatePreview(preview, 240), indexText,
+		); err != nil {
+			return RebuildStats{}, err
+		}
+	}
+
+	// 5. Lookup pins (large glossaries / entity tables indexed so `lbm search --type pin` finds them)
+	pins, err := vault.LoadPins(v)
+	if err != nil {
+		return RebuildStats{}, err
+	}
+	_, lookupPins := vault.ActivePins(pins)
+	for _, p := range lookupPins {
+		lines := strings.Split(p.Body, "\n")
+		for lineNo, rawLine := range lines {
+			line := strings.TrimSpace(rawLine)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			refID := fmt.Sprintf("pin_%s_%d", p.Meta.ID, lineNo+1)
+			stats.PinItems++
+			if err := insertRow(
+				refID, "pin_lookup", p.RelPath, -1, lineNo,
+				0, "pin", p.RelPath, fmt.Sprintf("L%d", lineNo+1), "manual", 1.0,
+				"ok", "", p.Meta.ID, lineNo+1,
+				p.Meta.Author, strings.Join(p.Meta.Tags, ","), truncatePreview(line, 160), "",
+				truncatePreview(line, 240), p.Meta.ID+" "+line,
+			); err != nil {
+				return RebuildStats{}, err
+			}
+		}
+	}
+
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta_kv(k, v) VALUES ('last_sync', ?)`, model.NowRFC3339()); err != nil {
+		return RebuildStats{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return RebuildStats{}, err
+	}
+	stats.DurationMs = time.Since(start).Milliseconds()
+	return stats, nil
+}
+
+func insertRecord(
+	fn func(refID, kind, packFile string, blockIdx, itemIdx int, ts int64, sourceType, sourcePath, locator, method string, conf float64, status, failReason, sessionID string, seq int, speakers, tags, summary, sha, preview, indexText string) error,
+	kind, packFile string, blockIdx, itemIdx int, rec model.Record,
+) error {
+	speakers := strings.Join(rec.Speakers, ",")
+	tags := strings.Join(rec.Tags, ",")
+	summary := rec.Summary
+	if summary == "" {
+		summary = truncatePreview(rec.Content, 140)
+	}
+	if rec.Status == "unreadable" && summary == "" {
+		summary = fmt.Sprintf("[UNREADABLE] %s (%s)", rec.SourcePath, rec.FailReason)
+	}
+	conf := rec.ExtractConf
+	if conf == 0 && rec.ExtractMethod == "native" {
+		conf = 1.0
+	}
+	// Crucial: index source_path + locator + speakers + tags + summary + content all together!
+	indexText := strings.Join([]string{
+		rec.SourcePath, rec.Locator, rec.SessionID, speakers, tags, rec.Summary, rec.Content, rec.FailReason,
+	}, " ")
+	preview := truncatePreview(rec.Content, 240)
+	if preview == "" {
+		preview = summary
+	}
+	return fn(
+		rec.RefID, kind, packFile, blockIdx, itemIdx,
+		rec.TS, rec.SourceType, rec.SourcePath, rec.Locator, rec.ExtractMethod, conf,
+		rec.Status, rec.FailReason, rec.SessionID, rec.Seq,
+		speakers, tags, truncatePreview(summary, 160), rec.ContentSHA256, preview, indexText,
+	)
+}
+
+func truncatePreview(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+// EnsureIndex opens index.sqlite, rebuilding automatically if it doesn't exist yet.
+func EnsureIndex(v *vault.Vault) (*sql.DB, error) {
+	dbPath := filepath.Join(v.RootDir, ".cache", IndexDBName)
+	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+		if _, err := Rebuild(v); err != nil {
+			return nil, err
+		}
+	}
+	return Open(v)
+}
+
+// AppendHotRecords incrementally inserts newly appended hot records into index.sqlite
+// in O(K) (~2-5ms) instead of rebuilding the whole vault, keeping hooks ultra-fast.
+func AppendHotRecords(v *vault.Vault, hotRelFile string, startItemIdx int, recs []model.Record) error {
+	if len(recs) == 0 {
+		return nil
+	}
+	db, err := EnsureIndex(v)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmtChunk, err := tx.Prepare(`
+INSERT OR REPLACE INTO chunks (
+    ref_id, kind, pack_file, block_idx, item_idx, ts, source_type, source_path,
+    locator, extract_method, extract_conf, status, fail_reason, session_id, seq,
+    speakers, tags, summary, content_sha256, preview
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmtChunk.Close()
+
+	stmtDelFTS, err := tx.Prepare(`DELETE FROM chunks_fts WHERE ref_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmtDelFTS.Close()
+
+	stmtFTS, err := tx.Prepare(`INSERT INTO chunks_fts (ref_id, tokens) VALUES (?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmtFTS.Close()
+
+	insertRow := func(
+		refID, kind, packFile string, blockIdx, itemIdx int,
+		ts int64, sourceType, sourcePath, locator, method string, conf float64,
+		status, failReason, sessionID string, seq int,
+		speakers, tags, summary, sha, preview, indexText string,
+	) error {
+		if status == "" {
+			status = "ok"
+		}
+		if _, err := stmtChunk.Exec(
+			refID, kind, packFile, blockIdx, itemIdx, ts, sourceType, sourcePath,
+			locator, method, conf, status, failReason, sessionID, seq,
+			speakers, tags, summary, sha, preview,
+		); err != nil {
+			return err
+		}
+		_, _ = stmtDelFTS.Exec(refID)
+		toks := tokenizer.TokenizeForIndex(indexText)
+		if _, err := stmtFTS.Exec(refID, toks); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	for i, rec := range recs {
+		if err := insertRecord(insertRow, "hot", hotRelFile, -1, startItemIdx+i, rec); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// MemoryMapInfo holds compact aggregate stats for `lbm brief`.
+type MemoryMapInfo struct {
+	TotalChunks int            `json:"total_chunks"`
+	ByType      map[string]int `json:"by_type"`
+	TopSpeakers []string       `json:"top_speakers,omitempty"`
+	TopSessions []string       `json:"top_sessions,omitempty"`
+	MinTS       int64          `json:"min_ts,omitempty"`
+	MaxTS       int64          `json:"max_ts,omitempty"`
+	Unreadable  int            `json:"unreadable"`
+}
+
+// BuildMemoryMap computes a compact Memory Map summary directly from SQLite.
+func BuildMemoryMap(v *vault.Vault) (MemoryMapInfo, error) {
+	db, err := EnsureIndex(v)
+	if err != nil {
+		return MemoryMapInfo{}, err
+	}
+	defer db.Close()
+
+	info := MemoryMapInfo{
+		ByType: make(map[string]int),
+	}
+	_ = db.QueryRow(`SELECT COUNT(*) FROM chunks`).Scan(&info.TotalChunks)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM chunks WHERE status = 'unreadable'`).Scan(&info.Unreadable)
+	_ = db.QueryRow(`SELECT COALESCE(MIN(ts), 0), COALESCE(MAX(ts), 0) FROM chunks WHERE ts > 0`).Scan(&info.MinTS, &info.MaxTS)
+
+	rows, err := db.Query(`SELECT source_type, COUNT(*) FROM chunks WHERE source_type != '' GROUP BY source_type ORDER BY COUNT(*) DESC`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var t string
+			var c int
+			if err := rows.Scan(&t, &c); err == nil {
+				info.ByType[t] = c
+			}
+		}
+	}
+
+	// Top speakers
+	spCounts := make(map[string]int)
+	sRows, err := db.Query(`SELECT speakers FROM chunks WHERE speakers != '' AND kind IN ('pack','hot')`)
+	if err == nil {
+		defer sRows.Close()
+		for sRows.Next() {
+			var sp string
+			if err := sRows.Scan(&sp); err == nil {
+				for _, part := range strings.Split(sp, ",") {
+					p := strings.TrimSpace(part)
+					if p != "" {
+						spCounts[p]++
+					}
+				}
+			}
+		}
+	}
+	info.TopSpeakers = topNKeys(spCounts, 8)
+
+	// Top sessions
+	sesRows, err := db.Query(`SELECT session_id, COUNT(*) FROM chunks WHERE session_id != '' AND kind IN ('pack','hot') GROUP BY session_id ORDER BY COUNT(*) DESC LIMIT 8`)
+	if err == nil {
+		defer sesRows.Close()
+		for sesRows.Next() {
+			var sid string
+			var cnt int
+			if err := sesRows.Scan(&sid, &cnt); err == nil {
+				info.TopSessions = append(info.TopSessions, fmt.Sprintf("%s(%d)", sid, cnt))
+			}
+		}
+	}
+
+	return info, nil
+}
+
+func topNKeys(m map[string]int, n int) []string {
+	type kv struct {
+		k string
+		v int
+	}
+	arr := make([]kv, 0, len(m))
+	for k, v := range m {
+		arr = append(arr, kv{k, v})
+	}
+	sort.Slice(arr, func(i, j int) bool {
+		if arr[i].v != arr[j].v {
+			return arr[i].v > arr[j].v
+		}
+		return arr[i].k < arr[j].k
+	})
+	if len(arr) > n {
+		arr = arr[:n]
+	}
+	out := make([]string, len(arr))
+	for i, x := range arr {
+		out[i] = x.k
+	}
+	return out
+}

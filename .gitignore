@@ -1,0 +1,9 @@
+# Local derived SQLite index (never commit binary DB)
+.lbm/.cache/
+**/.lbm/.cache/
+
+# Compiled binaries
+lbm
+lbm.exe
+dist/
+*.test
