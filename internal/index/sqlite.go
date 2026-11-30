@@ -137,12 +137,20 @@ INSERT OR REPLACE INTO chunks (
 	}
 	defer stmtChunk.Close()
 
+	stmtDelFTSByRowID, err := tx.Prepare(`DELETE FROM chunks_fts WHERE rowid = ?`)
+	if err != nil {
+		return RebuildStats{}, err
+	}
+	defer stmtDelFTSByRowID.Close()
+
 	stmtFTS, err := tx.Prepare(`INSERT INTO chunks_fts (ref_id, tokens) VALUES (?, ?)`)
 	if err != nil {
 		return RebuildStats{}, err
 	}
 	defer stmtFTS.Close()
 
+	// Track ref_id -> chunks_fts rowid in memory for O(1) deduplication (avoids O(N^2) UNINDEXED scan)
+	ftsRowIDs := make(map[string]int64)
 	var stats RebuildStats
 
 	insertRow := func(
@@ -164,9 +172,18 @@ INSERT OR REPLACE INTO chunks (
 		); err != nil {
 			return err
 		}
+		if prevRowID, exists := ftsRowIDs[refID]; exists {
+			if _, err := stmtDelFTSByRowID.Exec(prevRowID); err != nil {
+				return err
+			}
+		}
 		toks := tokenizer.TokenizeForIndex(indexText)
-		if _, err := stmtFTS.Exec(refID, toks); err != nil {
+		res, err := stmtFTS.Exec(refID, toks)
+		if err != nil {
 			return err
+		}
+		if rid, err := res.LastInsertId(); err == nil {
+			ftsRowIDs[refID] = rid
 		}
 		return nil
 	}
@@ -506,6 +523,54 @@ INSERT OR REPLACE INTO chunks (
 	now := time.Now()
 	_ = os.Chtimes(filepath.Join(v.RootDir, ".cache", IndexDBName), now, now)
 	return nil
+}
+
+// ExistingRefInfo holds lightweight metadata for dedup checks during ingest.
+type ExistingRefInfo struct {
+	ContentSHA256 string
+	Summary       string
+}
+
+// LookupExistingRefs returns a map of ref_id -> ExistingRefInfo for any ref_ids already present in chunks.
+func LookupExistingRefs(v *vault.Vault, refIDs []string) (map[string]ExistingRefInfo, error) {
+	out := make(map[string]ExistingRefInfo)
+	if len(refIDs) == 0 {
+		return out, nil
+	}
+	db, err := EnsureIndex(v)
+	if err != nil {
+		return out, err
+	}
+	defer db.Close()
+
+	// Query in batches of 500 to stay well under SQLite variable limits
+	const batchSize = 500
+	for start := 0; start < len(refIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(refIDs) {
+			end = len(refIDs)
+		}
+		batch := refIDs[start:end]
+		ph := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			ph[i] = "?"
+			args[i] = id
+		}
+		q := "SELECT ref_id, content_sha256, summary FROM chunks WHERE ref_id IN (" + strings.Join(ph, ",") + ")"
+		rows, err := db.Query(q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, sha, sum string
+			if err := rows.Scan(&id, &sha, &sum); err == nil {
+				out[id] = ExistingRefInfo{ContentSHA256: sha, Summary: sum}
+			}
+		}
+		rows.Close()
+	}
+	return out, nil
 }
 
 // MemoryMapInfo holds compact aggregate stats for `lbm brief`.

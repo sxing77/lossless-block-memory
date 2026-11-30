@@ -289,11 +289,59 @@ func Seal(vaultDir string, cfg model.Config, force bool) (SealResult, error) {
 		return SealResult{}, err
 	}
 
-	// Remove sealed hot files after manifest commit
-	for _, hf := range hotFiles {
-		_ = os.Remove(hf)
+	// Archive sealed hot files into .cache/sealed_hot/ (7-day local rolling safety net, never synced to Git)
+	if err := archiveSealedHotFiles(vaultDir, hotFiles); err != nil {
+		return res, fmt.Errorf("seal succeeded but failed to archive hot files: %w", err)
 	}
 	return res, nil
+}
+
+func archiveSealedHotFiles(vaultDir string, hotFiles []string) error {
+	archiveDir := filepath.Join(vaultDir, ".cache", "sealed_hot")
+	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+		return err
+	}
+	stamp := time.Now().Format("20060102-150405")
+	for _, hf := range hotFiles {
+		dest := filepath.Join(archiveDir, fmt.Sprintf("%s-%s", stamp, filepath.Base(hf)))
+		if err := os.Rename(hf, dest); err != nil {
+			// Fallback: copy + remove if rename fails across mount/lock
+			data, rerr := os.ReadFile(hf)
+			if rerr != nil {
+				return rerr
+			}
+			if werr := os.WriteFile(dest, data, 0o644); werr != nil {
+				return werr
+			}
+			if rmErr := os.Remove(hf); rmErr != nil {
+				return rmErr
+			}
+		}
+	}
+	// Rolling cleanup: prune sealed_hot backups older than 7 days (keep at most 50 newest)
+	entries, err := os.ReadDir(archiveDir)
+	if err != nil {
+		return nil
+	}
+	cutoff := time.Now().Add(-7 * 24 * time.Hour)
+	var kept []os.DirEntry
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(archiveDir, e.Name()))
+		} else {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) > 50 {
+		sort.Slice(kept, func(i, j int) bool { return kept[i].Name() < kept[j].Name() })
+		for _, e := range kept[:len(kept)-50] {
+			_ = os.Remove(filepath.Join(archiveDir, e.Name()))
+		}
+	}
+	return nil
 }
 
 func writeOnePack(packsDir string, enc *zstd.Encoder, recs []model.Record, blockMaxBytes, blockMaxItems int) (model.PackEntry, error) {

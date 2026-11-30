@@ -349,8 +349,10 @@ func handleCCStop(v *vault.Vault, client string, in claudeCodexHookInput, stdout
 		}
 		safeText, _ := guard.Redact(text)
 		cs.TranscriptSeq++
+		sha := pack.ComputeContentSHA256(safeText)
+		detRef := deterministicTranscriptRefID(client, convID, role, sha)
 		newRecs = append(newRecs, model.Record{
-			RefID:         genRefID("c"),
+			RefID:         detRef,
 			TS:            now,
 			SourceType:    "chat",
 			SourcePath:    "transcript/" + client + "/" + convID,
@@ -363,12 +365,14 @@ func handleCCStop(v *vault.Vault, client string, in claudeCodexHookInput, stdout
 			Speakers:      []string{role},
 			Tags:          []string{client, "auto-archive"},
 			Content:       safeText,
+			ContentSHA256: sha,
 		})
 	}
 
 	cs.TranscriptOffset = info.Size()
 	saveHookState(v.RootDir, st)
 
+	newRecs = filterNewTranscriptRecords(v, newRecs)
 	if len(newRecs) == 0 {
 		return writeJSON(stdout, noop)
 	}

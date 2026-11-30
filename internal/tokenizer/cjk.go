@@ -25,21 +25,89 @@ func Normalize(s string) string {
 	return b.String()
 }
 
+// normalizeWidthOnly converts full-width ASCII to half-width while preserving ASCII case
+// so CamelCase boundaries (e.g. BMSStack, PageResult) can be split before lowercasing.
+func normalizeWidthOnly(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == 0x3000 {
+			b.WriteByte(' ')
+			continue
+		}
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r = r - 0xFEE0
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func isHan(r rune) bool {
 	return unicode.Is(unicode.Han, r)
 }
 
+func isASCIIUpper(r rune) bool {
+	return r >= 'A' && r <= 'Z'
+}
+
+func isASCIILower(r rune) bool {
+	return r >= 'a' && r <= 'z'
+}
+
 func isASCIIWord(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+func isPureASCIIAlnum(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// splitCamelCase splits identifiers like "BMSStack" -> ["BMS", "Stack"], "PageResult" -> ["Page", "Result"].
+func splitCamelCase(s string) []string {
+	runes := []rune(s)
+	if len(runes) <= 1 {
+		return nil
+	}
+	var parts []string
+	start := 0
+	for i := 1; i < len(runes); i++ {
+		prev := runes[i-1]
+		curr := runes[i]
+		var next rune
+		if i+1 < len(runes) {
+			next = runes[i+1]
+		}
+		// Split on lower->Upper ("camelCase") OR Upper->Upper+lower ("BMSStack" before 'S')
+		if (isASCIILower(prev) && isASCIIUpper(curr)) ||
+			(isASCIIUpper(prev) && isASCIIUpper(curr) && isASCIILower(next)) {
+			if i > start {
+				parts = append(parts, string(runes[start:i]))
+				start = i
+			}
+		}
+	}
+	if start > 0 && start < len(runes) {
+		parts = append(parts, string(runes[start:]))
+	}
+	return parts
 }
 
 // TokenizeForIndex produces a whitespace-separated token stream suitable for SQLite FTS5 unicode61.
 // It emits:
-// - ASCII alphanumeric tokens (preserving full identifiers like pay_callback_log AND sub-parts pay, callback, log)
+// - ASCII alphanumeric tokens (preserving full identifiers, snake_case parts, AND CamelCase parts like BMSStack -> bms, stack)
 // - CJK bigrams AND CJK unigrams (so 1-char, 2-char terms like 报销, and multi-char phrases like 司马青衫 all match)
 // - Cross-boundary tokens between ASCII and CJK (so B市 matches B市高新区, 5万 matches 5万元)
 func TokenizeForIndex(text string) string {
-	norm := Normalize(text)
+	norm := normalizeWidthOnly(text)
 	runes := []rune(norm)
 	if len(runes) == 0 {
 		return ""
@@ -57,14 +125,25 @@ func TokenizeForIndex(text string) string {
 			for i < len(runes) && (isASCIIWord(runes[i]) || runes[i] == '_') {
 				i++
 			}
-			raw := string(runes[start:i])
-			raw = strings.Trim(raw, "_")
+			rawOrig := strings.Trim(string(runes[start:i]), "_")
+			raw := strings.ToLower(rawOrig)
 			if raw != "" {
+				emitted := map[string]bool{raw: true}
 				out = append(out, raw)
-				if strings.Contains(raw, "_") {
-					for _, part := range strings.Split(raw, "_") {
-						if part != "" && part != raw {
-							out = append(out, part)
+				for _, segOrig := range strings.Split(rawOrig, "_") {
+					if segOrig == "" {
+						continue
+					}
+					segLow := strings.ToLower(segOrig)
+					if !emitted[segLow] {
+						emitted[segLow] = true
+						out = append(out, segLow)
+					}
+					for _, cp := range splitCamelCase(segOrig) {
+						cpLow := strings.ToLower(cp)
+						if cpLow != "" && !emitted[cpLow] {
+							emitted[cpLow] = true
+							out = append(out, cpLow)
 						}
 					}
 				}
@@ -94,7 +173,7 @@ func TokenizeForIndex(text string) string {
 				for j < len(runes) && isASCIIWord(runes[j]) {
 					j++
 				}
-				nextASCII := string(runes[i:j])
+				nextASCII := strings.ToLower(string(runes[i:j]))
 				if nextASCII != "" {
 					out = append(out, string(seg[len(seg)-1])+nextASCII)
 				}
@@ -109,14 +188,20 @@ func TokenizeForIndex(text string) string {
 	return strings.Join(out, " ")
 }
 
-// BuildFTSQuery converts a user query (supporting spaces as AND and literal "OR" as OR)
-// into a safe SQLite FTS5 MATCH expression aligned with TokenizeForIndex.
+// BuildFTSQuery converts a user query into an FTS5 MATCH expression with smart ASCII prefix expansion
+// (so abbreviations like MPP match mppt/mppt_power while boosting exact hits).
 func BuildFTSQuery(query string) string {
+	return BuildFTSQueryWithOptions(query, false)
+}
+
+// BuildFTSQueryWithOptions converts a user query (supporting spaces as AND, literal "OR" as OR,
+// and explicit trailing "*" prefix wildcards) into a safe SQLite FTS5 MATCH expression.
+// When exact is false, pure ASCII tokens of length >= 3 automatically expand to ("tok" OR "tok"*).
+func BuildFTSQueryWithOptions(query string, exact bool) string {
 	trimmed := strings.TrimSpace(query)
 	if trimmed == "" {
 		return ""
 	}
-	// Split by whitespace while preserving uppercase OR operator
 	fields := strings.Fields(trimmed)
 	var clauses []string
 	for _, f := range fields {
@@ -126,21 +211,30 @@ func BuildFTSQuery(query string) string {
 			}
 			continue
 		}
-		toks := tokenizeQueryTerm(f)
+		explicitPrefix := strings.HasSuffix(f, "*")
+		cleanField := strings.TrimRight(f, "*")
+		toks := tokenizeQueryTerm(cleanField)
 		if len(toks) == 0 {
 			continue
 		}
-		if len(toks) == 1 {
-			clauses = append(clauses, quoteFTS(toks[0]))
-		} else {
-			quoted := make([]string, len(toks))
-			for i, t := range toks {
-				quoted[i] = quoteFTS(t)
+		exprs := make([]string, len(toks))
+		for i, t := range toks {
+			isLast := i == len(toks)-1
+			if explicitPrefix && isLast && isPureASCIIAlnum(t) {
+				exprs[i] = quoteFTS(t) + "*"
+			} else if !exact && len(t) >= 3 && isPureASCIIAlnum(t) {
+				// Boost exact word hits while also matching prefix extensions (e.g. MPP -> mppt, BMS -> bmsstack)
+				exprs[i] = "(" + quoteFTS(t) + " OR " + quoteFTS(t) + "*)"
+			} else {
+				exprs[i] = quoteFTS(t)
 			}
-			clauses = append(clauses, "("+strings.Join(quoted, " AND ")+")")
+		}
+		if len(exprs) == 1 {
+			clauses = append(clauses, exprs[0])
+		} else {
+			clauses = append(clauses, "("+strings.Join(exprs, " AND ")+")")
 		}
 	}
-	// Strip trailing OR
 	for len(clauses) > 0 && clauses[len(clauses)-1] == "OR" {
 		clauses = clauses[:len(clauses)-1]
 	}
@@ -148,7 +242,6 @@ func BuildFTSQuery(query string) string {
 		return ""
 	}
 
-	// Join non-OR adjacent clauses with AND
 	var finalParts []string
 	for i, c := range clauses {
 		if i > 0 && c != "OR" && clauses[i-1] != "OR" {

@@ -644,7 +644,7 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	var ts int64
 	var seq int
 	var conf float64
-	var isAsset, linkOnly, forceSeal, allowSecret, redact bool
+	var isAsset, linkOnly, forceSeal, allowSecret, redact, replaceDup bool
 	var chunkBytes int
 
 	bindCommonFlags(fs, &cf)
@@ -671,6 +671,7 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	fs.StringVar(&ocrText, "ocr", "", "Asset OCR text")
 	fs.IntVar(&chunkBytes, "chunk-bytes", 4096, "Max bytes per chunk when ingesting plain text files")
 	fs.BoolVar(&forceSeal, "seal", false, "Immediately seal hot records into .zstpack after ingest")
+	fs.BoolVar(&replaceDup, "replace", false, "Overwrite existing records when ref_id already exists with modified content/summary")
 	fs.BoolVar(&allowSecret, "allow-secret", false, "Allow secrets past secret guard")
 	fs.BoolVar(&redact, "redact", false, "Redact detected secrets")
 
@@ -915,7 +916,73 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 		return nil
 	}
 
-	if _, err := pack.AppendHot(v.RootDir, v.Config.DeviceID, recs); err != nil {
+	// Idempotent deduplication by ref_id (prevents physical & FTS bloat on repeated ingestion)
+	candidateIDs := make([]string, 0, len(recs))
+	for i := range recs {
+		if recs[i].ContentSHA256 == "" && recs[i].Content != "" {
+			recs[i].ContentSHA256 = pack.ComputeContentSHA256(recs[i].Content)
+		}
+		candidateIDs = append(candidateIDs, recs[i].RefID)
+	}
+	existingMap, err := index.LookupExistingRefs(v, candidateIDs)
+	if err != nil {
+		return err
+	}
+
+	var toWrite []model.Record
+	seenInBatch := make(map[string]int, len(recs))
+	skippedDup := 0
+	skippedConflict := 0
+	replacedCount := 0
+
+	for _, rec := range recs {
+		// Deduplicate within the same batch first
+		if prevIdx, ok := seenInBatch[rec.RefID]; ok {
+			if replaceDup {
+				toWrite[prevIdx] = rec
+				replacedCount++
+			} else {
+				skippedDup++
+			}
+			continue
+		}
+		// Check against already-stored vault records
+		if ex, exists := existingMap[rec.RefID]; exists {
+			sameContent := ex.ContentSHA256 == rec.ContentSHA256
+			sameSummary := rec.Summary == "" || ex.Summary == rec.Summary
+			if sameContent && sameSummary {
+				skippedDup++
+				continue
+			}
+			if !replaceDup {
+				skippedConflict++
+				continue
+			}
+			replacedCount++
+		}
+		seenInBatch[rec.RefID] = len(toWrite)
+		toWrite = append(toWrite, rec)
+	}
+
+	if len(toWrite) == 0 {
+		if cf.asJSON {
+			return writeJSON(stdout, map[string]any{
+				"ingested":         0,
+				"skipped_dup":      skippedDup,
+				"skipped_conflict": skippedConflict,
+				"replaced":         0,
+			})
+		}
+		msg := fmt.Sprintf("Ingested 0 record(s) (skipped %d duplicate(s)", skippedDup)
+		if skippedConflict > 0 {
+			msg += fmt.Sprintf(", %d modified conflict(s) — pass --replace to overwrite", skippedConflict)
+		}
+		msg += ")"
+		fmt.Fprintln(stdout, msg)
+		return nil
+	}
+
+	if _, err := pack.AppendHot(v.RootDir, v.Config.DeviceID, toWrite); err != nil {
 		return err
 	}
 	sealRes, err := pack.Seal(v.RootDir, v.Config, forceSeal)
@@ -929,13 +996,16 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 
 	if cf.asJSON {
 		return writeJSON(stdout, map[string]any{
-			"ingested":    len(recs),
-			"first_ref":   recs[0].RefID,
-			"last_ref":    recs[len(recs)-1].RefID,
-			"sealed":      len(sealRes.CreatedPacks),
-			"raw_bytes":   sealRes.RawBytes,
-			"pack_bytes":  sealRes.PackBytes,
-			"index_ms":    syncStats.DurationMs,
+			"ingested":         len(toWrite),
+			"replaced":         replacedCount,
+			"skipped_dup":      skippedDup,
+			"skipped_conflict": skippedConflict,
+			"first_ref":        toWrite[0].RefID,
+			"last_ref":         toWrite[len(toWrite)-1].RefID,
+			"sealed":           len(sealRes.CreatedPacks),
+			"raw_bytes":        sealRes.RawBytes,
+			"pack_bytes":       sealRes.PackBytes,
+			"index_ms":         syncStats.DurationMs,
 		})
 	}
 
@@ -944,8 +1014,22 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 		ratio := float64(sealRes.RawBytes) / float64(sealRes.PackBytes)
 		sealNote = fmt.Sprintf(" | sealed %d pack(s) (%.2fx compression)", len(sealRes.CreatedPacks), ratio)
 	}
-	fmt.Fprintf(stdout, "Ingested %d record(s) [first=%s]%s | indexed in %dms\n",
-		len(recs), recs[0].RefID, sealNote, syncStats.DurationMs)
+	dedupNote := ""
+	if replacedCount > 0 || skippedDup > 0 || skippedConflict > 0 {
+		var parts []string
+		if replacedCount > 0 {
+			parts = append(parts, fmt.Sprintf("replaced=%d", replacedCount))
+		}
+		if skippedDup > 0 {
+			parts = append(parts, fmt.Sprintf("skipped_dup=%d", skippedDup))
+		}
+		if skippedConflict > 0 {
+			parts = append(parts, fmt.Sprintf("skipped_conflict=%d (use --replace)", skippedConflict))
+		}
+		dedupNote = " (" + strings.Join(parts, ", ") + ")"
+	}
+	fmt.Fprintf(stdout, "Ingested %d record(s)%s [first=%s]%s | indexed in %dms\n",
+		len(toWrite), dedupNote, toWrite[0].RefID, sealNote, syncStats.DurationMs)
 	return nil
 }
 
@@ -1116,7 +1200,7 @@ func cmdSearch(args []string, stdout io.Writer) error {
 	var cf commonFlags
 	var filterQuery, types, speakers, tags, status, session, sinceStr, untilStr string
 	var limit int
-	var flat bool
+	var flat, exact bool
 	bindCommonFlags(fs, &cf)
 	fs.StringVar(&filterQuery, "filter", "", "Secondary FTS filter expression (ANDed with query)")
 	fs.StringVar(&types, "type", "", "Comma-separated source types (chat,doc,book,table,asset,ledger,decision,pin,stash)")
@@ -1128,6 +1212,7 @@ func cmdSearch(args []string, stdout io.Writer) error {
 	fs.StringVar(&untilStr, "until", "", "End date (YYYY-MM-DD)")
 	fs.IntVar(&limit, "limit", 30, "Maximum hits")
 	fs.BoolVar(&flat, "flat", false, "Print flat list instead of timeline clusters")
+	fs.BoolVar(&exact, "exact", false, "Require exact ASCII whole-word matching (disable automatic prefix expansion)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
@@ -1140,6 +1225,7 @@ func cmdSearch(args []string, stdout io.Writer) error {
 	opts := index.SearchOptions{
 		Query:     strings.Join(fs.Args(), " "),
 		Filter:    filterQuery,
+		Exact:     exact,
 		Types:     splitCSV(types),
 		Speakers:  splitCSV(speakers),
 		Tags:      splitCSV(tags),

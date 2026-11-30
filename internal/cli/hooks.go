@@ -454,8 +454,10 @@ func handleAgyStop(v *vault.Vault, in agyHookInput, stdout io.Writer) error {
 		}
 		safeText, _ := guard.Redact(text)
 		cs.TranscriptSeq++
+		sha := pack.ComputeContentSHA256(safeText)
+		detRef := deterministicTranscriptRefID("agy", convID, speaker, sha)
 		newRecs = append(newRecs, model.Record{
-			RefID:         genRefID("c"),
+			RefID:         detRef,
 			TS:            now,
 			SourceType:    "chat",
 			SourcePath:    "transcript/" + convID,
@@ -468,12 +470,14 @@ func handleAgyStop(v *vault.Vault, in agyHookInput, stdout io.Writer) error {
 			Speakers:      []string{speaker},
 			Tags:          []string{"antigravity", "auto-archive"},
 			Content:       safeText,
+			ContentSHA256: sha,
 		})
 	}
 
 	cs.TranscriptOffset = info.Size()
 	saveHookState(v.RootDir, st)
 
+	newRecs = filterNewTranscriptRecords(v, newRecs)
 	if len(newRecs) == 0 {
 		return writeJSON(stdout, noop)
 	}
@@ -498,6 +502,41 @@ func shortConvID(id string) string {
 		return id
 	}
 	return id[:8]
+}
+
+// deterministicTranscriptRefID derives a stable ref_id from (client, convID, speaker, contentSHA)
+// so re-reading a transcript after .cache reset or folder migration never creates duplicate chat records.
+func deterministicTranscriptRefID(client, convID, speaker, contentSHA string) string {
+	key := fmt.Sprintf("%s|%s|%s|%s", client, convID, speaker, contentSHA)
+	h := pack.ComputeContentSHA256(key)
+	return fmt.Sprintf("c_%s_%s", shortConvID(convID), h[:10])
+}
+
+func filterNewTranscriptRecords(v *vault.Vault, recs []model.Record) []model.Record {
+	if len(recs) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(recs))
+	for _, r := range recs {
+		ids = append(ids, r.RefID)
+	}
+	existing, err := index.LookupExistingRefs(v, ids)
+	if err != nil {
+		return recs
+	}
+	seen := make(map[string]bool, len(recs))
+	var out []model.Record
+	for _, r := range recs {
+		if seen[r.RefID] {
+			continue
+		}
+		if _, exists := existing[r.RefID]; exists {
+			continue
+		}
+		seen[r.RefID] = true
+		out = append(out, r)
+	}
+	return out
 }
 
 // cleanTranscriptContent strips internal host metadata tags (e.g. <USER_REQUEST>, <ADDITIONAL_METADATA>)

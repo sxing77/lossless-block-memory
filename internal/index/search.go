@@ -15,7 +15,8 @@ type SearchOptions struct {
 	Query       string
 	RawFTSQuery string   // optional pre-built FTS5 MATCH expression (bypasses BuildFTSQuery)
 	Filter      string   // optional secondary FTS query (ANDed with Query)
-	Types      []string // source_type filter (e.g. chat, book, table, asset, ledger, decision, pin)
+	Exact       bool     // disable automatic ASCII prefix expansion
+	Types       []string // source_type filter (e.g. chat, book, table, asset, ledger, decision, pin)
 	Speakers   []string // speakers filter (matches if any or all; we match ANY speaker listed if comma-separated, or exact substring)
 	Tags       []string // tag filter
 	Status     string   // ok | unreadable | "" (all)
@@ -74,10 +75,10 @@ func Search(v *vault.Vault, opts SearchOptions) (SearchResult, error) {
 	var ftsParts []string
 	if strings.TrimSpace(opts.RawFTSQuery) != "" {
 		ftsParts = append(ftsParts, "("+opts.RawFTSQuery+")")
-	} else if q := tokenizer.BuildFTSQuery(opts.Query); q != "" {
+	} else if q := tokenizer.BuildFTSQueryWithOptions(opts.Query, opts.Exact); q != "" {
 		ftsParts = append(ftsParts, "("+q+")")
 	}
-	if fq := tokenizer.BuildFTSQuery(opts.Filter); fq != "" {
+	if fq := tokenizer.BuildFTSQueryWithOptions(opts.Filter, opts.Exact); fq != "" {
 		ftsParts = append(ftsParts, "("+fq+")")
 	}
 	ftsExpr := strings.Join(ftsParts, " AND ")
