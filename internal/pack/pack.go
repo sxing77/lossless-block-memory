@@ -26,13 +26,89 @@ func ComputeContentSHA256(content string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// HotFilePath returns the device-sharded hot jsonl path inside vaultDir.
+// HotFilePath returns the device-sharded hot jsonl path inside vaultDir (legacy default).
 func HotFilePath(vaultDir, deviceID string) string {
 	safe := sanitizeID(deviceID)
 	if safe == "" {
 		safe = "local"
 	}
 	return filepath.Join(vaultDir, "hot", fmt.Sprintf("active-%s.jsonl", safe))
+}
+
+// HotFilePathNS returns the namespace- and device-sharded hot jsonl path inside vaultDir.
+func HotFilePathNS(vaultDir, namespace, deviceID string) string {
+	safeDev := sanitizeID(deviceID)
+	if safeDev == "" {
+		safeDev = "local"
+	}
+	safeNS := sanitizeID(namespace)
+	if safeNS == "" {
+		return HotFilePath(vaultDir, deviceID)
+	}
+	return filepath.Join(vaultDir, "hot", fmt.Sprintf("%s--%s.jsonl", safeNS, safeDev))
+}
+
+// DiscoveredPack represents a .zstpack discovered directly from disk (zero reliance on manifest.json).
+type DiscoveredPack struct {
+	Namespace  string // "chat" | "stash" | "notes" | "kb" | "default" (legacy root)
+	PackFile   string // relative path under packs/, e.g. "kb/p-20261130-a1b2.zstpack" or legacy "p-20261128-xxxx.zstpack"
+	BlocksFile string // relative path under packs/
+	ModTime    time.Time
+}
+
+// DiscoverPacks walks packs/ (both legacy root and namespace subdirs) to find all immutable .zstpack files.
+// Eliminates manifest.json as a single-file multi-device merge conflict point!
+func DiscoverPacks(vaultDir string) ([]DiscoveredPack, error) {
+	packsDir := filepath.Join(vaultDir, "packs")
+	if _, err := os.Stat(packsDir); os.IsNotExist(err) {
+		return nil, nil
+	}
+	var out []DiscoveredPack
+	err := filepath.WalkDir(packsDir, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() {
+			return werr
+		}
+		if !strings.HasSuffix(d.Name(), ".zstpack") {
+			return nil
+		}
+		rel, err := filepath.Rel(packsDir, p)
+		if err != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		blocksRel := strings.TrimSuffix(relSlash, ".zstpack") + ".blocks.bin"
+		if _, err := os.Stat(filepath.Join(packsDir, filepath.FromSlash(blocksRel))); err != nil {
+			return nil // skip incomplete pack without blocks.bin
+		}
+		ns := "default"
+		if idx := strings.IndexByte(relSlash, '/'); idx > 0 {
+			ns = relSlash[:idx]
+		}
+		var mt time.Time
+		if info, err := d.Info(); err == nil {
+			mt = info.ModTime()
+		}
+		out = append(out, DiscoveredPack{
+			Namespace:  ns,
+			PackFile:   relSlash,
+			BlocksFile: blocksRel,
+			ModTime:    mt,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Sort chronologically by filename (p-YYYYMMDD-...) so newer replacements naturally win on Rebuild
+	sort.Slice(out, func(i, j int) bool {
+		bi := filepath.Base(out[i].PackFile)
+		bj := filepath.Base(out[j].PackFile)
+		if bi != bj {
+			return bi < bj
+		}
+		return out[i].PackFile < out[j].PackFile
+	})
+	return out, nil
 }
 
 func sanitizeID(s string) string {
@@ -63,42 +139,81 @@ func CountHotLines(path string) int {
 	return n
 }
 
-// AppendHot appends records to the device's hot JSONL file.
+// AppendHot appends records to namespace- and device-sharded hot JSONL file(s).
+// If all records share a namespace, writes to hot/<ns>--<device>.jsonl; otherwise groups by namespace cleanly.
 func AppendHot(vaultDir, deviceID string, records []model.Record) (string, error) {
+	if len(records) == 0 {
+		return "", nil
+	}
 	hotDir := filepath.Join(vaultDir, "hot")
 	if err := os.MkdirAll(hotDir, 0o755); err != nil {
 		return "", err
 	}
-	path := HotFilePath(vaultDir, deviceID)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
 
-	w := bufio.NewWriter(f)
+	byNS := make(map[string][]model.Record)
+	var nsOrder []string
 	for _, rec := range records {
-		if rec.ContentSHA256 == "" && rec.Content != "" {
-			rec.ContentSHA256 = ComputeContentSHA256(rec.Content)
+		ns := rec.Namespace
+		if ns == "" {
+			ns = inferRecordNS(rec.SourceType)
+			rec.Namespace = ns
 		}
-		if rec.Status == "" {
-			rec.Status = "ok"
+		if _, ok := byNS[ns]; !ok {
+			nsOrder = append(nsOrder, ns)
 		}
-		line, err := json.Marshal(rec)
+		byNS[ns] = append(byNS[ns], rec)
+	}
+
+	var lastPath string
+	for _, ns := range nsOrder {
+		path := HotFilePathNS(vaultDir, ns, deviceID)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
 			return "", err
 		}
-		if _, err := w.Write(line); err != nil {
+		w := bufio.NewWriter(f)
+		for _, rec := range byNS[ns] {
+			if rec.ContentSHA256 == "" && rec.Content != "" {
+				rec.ContentSHA256 = ComputeContentSHA256(rec.Content)
+			}
+			if rec.Status == "" {
+				rec.Status = "ok"
+			}
+			line, err := json.Marshal(rec)
+			if err != nil {
+				f.Close()
+				return "", err
+			}
+			if _, err := w.Write(line); err != nil {
+				f.Close()
+				return "", err
+			}
+			if err := w.WriteByte('\n'); err != nil {
+				f.Close()
+				return "", err
+			}
+		}
+		if err := w.Flush(); err != nil {
+			f.Close()
 			return "", err
 		}
-		if err := w.WriteByte('\n'); err != nil {
-			return "", err
-		}
+		f.Close()
+		lastPath = path
 	}
-	if err := w.Flush(); err != nil {
-		return "", err
+	return lastPath, nil
+}
+
+func inferRecordNS(sourceType string) string {
+	switch strings.ToLower(strings.TrimSpace(sourceType)) {
+	case "chat":
+		return "chat"
+	case "stash":
+		return "stash"
+	case "note", "notes", "decision":
+		return "notes"
+	default:
+		return "kb"
 	}
-	return path, nil
 }
 
 // LoadManifest reads packs/manifest.json (returning an empty manifest if absent).
@@ -253,36 +368,60 @@ func Seal(vaultDir string, cfg model.Config, force bool) (SealResult, error) {
 		return SealResult{}, err
 	}
 
+	// Group records strictly by namespace so unrelated topics NEVER mix in the same .zstpack!
+	byNS := make(map[string][]model.Record)
+	for _, rec := range allRecords {
+		ns := rec.Namespace
+		if ns == "" {
+			ns = inferRecordNS(rec.SourceType)
+			rec.Namespace = ns
+		}
+		byNS[ns] = append(byNS[ns], rec)
+	}
+	var nsKeys []string
+	for k := range byNS {
+		nsKeys = append(nsKeys, k)
+	}
+	sort.Strings(nsKeys)
+
 	res := SealResult{SealedFiles: len(hotFiles)}
 
-	// Partition records into packs (each pack <= packMaxBytes raw)
-	idx := 0
-	for idx < len(allRecords) {
-		var packRecs []model.Record
-		var packRawBytes int64
-		for idx < len(allRecords) {
-			lineBytes, err := json.Marshal(allRecords[idx])
+	for _, ns := range nsKeys {
+		nsRecs := byNS[ns]
+		nsPacksDir := filepath.Join(packsDir, ns)
+		if err := os.MkdirAll(nsPacksDir, 0o755); err != nil {
+			return SealResult{}, err
+		}
+
+		// Partition records into packs (each pack <= packMaxBytes raw)
+		idx := 0
+		for idx < len(nsRecs) {
+			var packRecs []model.Record
+			var packRawBytes int64
+			for idx < len(nsRecs) {
+				lineBytes, err := json.Marshal(nsRecs[idx])
+				if err != nil {
+					return SealResult{}, err
+				}
+				lineLen := int64(len(lineBytes) + 1)
+				if len(packRecs) > 0 && packRawBytes+lineLen > int64(packMaxBytes) {
+					break
+				}
+				packRecs = append(packRecs, nsRecs[idx])
+				packRawBytes += lineLen
+				idx++
+			}
+
+			entry, err := writeOnePack(nsPacksDir, ns, enc, packRecs, blockMaxBytes, blockMaxItems)
 			if err != nil {
 				return SealResult{}, err
 			}
-			lineLen := int64(len(lineBytes) + 1)
-			if len(packRecs) > 0 && packRawBytes+lineLen > int64(packMaxBytes) {
-				break
-			}
-			packRecs = append(packRecs, allRecords[idx])
-			packRawBytes += lineLen
-			idx++
+			manifest.Packs = append(manifest.Packs, entry)
+			res.CreatedPacks = append(res.CreatedPacks, entry)
+			res.TotalItems += entry.ItemCount
+			res.RawBytes += entry.RawBytes
+			res.PackBytes += entry.PackBytes
 		}
-
-		entry, err := writeOnePack(packsDir, enc, packRecs, blockMaxBytes, blockMaxItems)
-		if err != nil {
-			return SealResult{}, err
-		}
-		manifest.Packs = append(manifest.Packs, entry)
-		res.CreatedPacks = append(res.CreatedPacks, entry)
-		res.TotalItems += entry.ItemCount
-		res.RawBytes += entry.RawBytes
-		res.PackBytes += entry.PackBytes
 	}
 
 	if err := SaveManifest(vaultDir, manifest); err != nil {
@@ -344,7 +483,7 @@ func archiveSealedHotFiles(vaultDir string, hotFiles []string) error {
 	return nil
 }
 
-func writeOnePack(packsDir string, enc *zstd.Encoder, recs []model.Record, blockMaxBytes, blockMaxItems int) (model.PackEntry, error) {
+func writeOnePack(nsPacksDir, ns string, enc *zstd.Encoder, recs []model.Record, blockMaxBytes, blockMaxItems int) (model.PackEntry, error) {
 	var packBuf bytes.Buffer
 	var offsets []uint64
 	offsets = append(offsets, 0)
@@ -401,13 +540,13 @@ func writeOnePack(packsDir string, enc *zstd.Encoder, recs []model.Record, block
 	blocksFile := packID + ".blocks.bin"
 
 	// Ensure unique filename if same second + same content
-	if _, err := os.Stat(filepath.Join(packsDir, packFile)); err == nil {
+	if _, err := os.Stat(filepath.Join(nsPacksDir, packFile)); err == nil {
 		packID = fmt.Sprintf("p-%s-%s", time.Now().Format("20060102-150405"), hexSum[:8])
 		packFile = packID + ".zstpack"
 		blocksFile = packID + ".blocks.bin"
 	}
 
-	if err := os.WriteFile(filepath.Join(packsDir, packFile), packBytes, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(nsPacksDir, packFile), packBytes, 0o644); err != nil {
 		return model.PackEntry{}, err
 	}
 
@@ -419,14 +558,22 @@ func writeOnePack(packsDir string, enc *zstd.Encoder, recs []model.Record, block
 			return model.PackEntry{}, err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(packsDir, blocksFile), offBuf.Bytes(), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(nsPacksDir, blocksFile), offBuf.Bytes(), 0o644); err != nil {
 		return model.PackEntry{}, err
+	}
+
+	relPack := packFile
+	relBlocks := blocksFile
+	if ns != "" && ns != "default" {
+		relPack = ns + "/" + packFile
+		relBlocks = ns + "/" + blocksFile
 	}
 
 	return model.PackEntry{
 		PackID:     packID,
-		PackFile:   packFile,
-		BlocksFile: blocksFile,
+		Namespace:  ns,
+		PackFile:   relPack,
+		BlocksFile: relBlocks,
 		BlockCount: len(offsets) - 1,
 		ItemCount:  len(recs),
 		RawBytes:   rawTotal,

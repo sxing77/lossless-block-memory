@@ -134,6 +134,7 @@ func cmdWrap(args []string, stdout, stderr io.Writer) (int, error) {
 	}
 	rec := model.Record{
 		RefID:         refID,
+		Namespace:     "stash",
 		TS:            model.NowUnix(),
 		SourceType:    "stash",
 		ExtractMethod: "native",
@@ -145,7 +146,7 @@ func cmdWrap(args []string, stdout, stderr io.Writer) (int, error) {
 		Content:       safeText,
 	}
 
-	hotPath := pack.HotFilePath(v.RootDir, v.Config.DeviceID)
+	hotPath := pack.HotFilePathNS(v.RootDir, "stash", v.Config.DeviceID)
 	startIdx := pack.CountHotLines(hotPath)
 	if _, err := pack.AppendHot(v.RootDir, v.Config.DeviceID, []model.Record{rec}); err == nil {
 		hotRel := filepath.ToSlash(filepath.Join("hot", filepath.Base(hotPath)))

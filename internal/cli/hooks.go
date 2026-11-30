@@ -282,10 +282,23 @@ func handleAgyPreInvocation(v *vault.Vault, in agyHookInput, projectOnly bool, s
 		}
 	}
 
-	searchAndFilter(v, v.Scope)
-	if v.Scope == "project" && !projectOnly && v.Config.InheritGlobal {
-		if gv, err := vault.OpenGlobal(); err == nil && gv != nil {
-			searchAndFilter(gv, "global")
+	seenVault := make(map[string]bool)
+	runSearch := func(target *vault.Vault, scopeTag string) {
+		if target == nil {
+			return
+		}
+		key := strings.ToLower(filepath.Clean(target.RootDir))
+		if seenVault[key] {
+			return
+		}
+		seenVault[key] = true
+		searchAndFilter(target, scopeTag)
+	}
+
+	runSearch(v, v.Scope)
+	if !projectOnly && (v.Scope == "global" || v.Config.InheritGlobal) {
+		for _, nv := range vault.OpenMountedVaults() {
+			runSearch(nv.Vault, nv.Alias)
 		}
 	}
 
@@ -458,6 +471,7 @@ func handleAgyStop(v *vault.Vault, in agyHookInput, stdout io.Writer) error {
 		detRef := deterministicTranscriptRefID("agy", convID, speaker, sha)
 		newRecs = append(newRecs, model.Record{
 			RefID:         detRef,
+			Namespace:     vault.NSChat,
 			TS:            now,
 			SourceType:    "chat",
 			SourcePath:    "transcript/" + convID,
@@ -477,24 +491,61 @@ func handleAgyStop(v *vault.Vault, in agyHookInput, stdout io.Writer) error {
 	cs.TranscriptOffset = info.Size()
 	saveHookState(v.RootDir, st)
 
-	newRecs = filterNewTranscriptRecords(v, newRecs)
 	if len(newRecs) == 0 {
 		return writeJSON(stdout, noop)
 	}
 
-	hotPath := pack.HotFilePath(v.RootDir, v.Config.DeviceID)
-	startIdx := pack.CountHotLines(hotPath)
-	if _, err := pack.AppendHot(v.RootDir, v.Config.DeviceID, newRecs); err == nil {
-		hotRel := filepath.ToSlash(filepath.Join("hot", filepath.Base(hotPath)))
-		sealRes, _ := pack.Seal(v.RootDir, v.Config, false)
-		if len(sealRes.CreatedPacks) > 0 {
-			_, _ = index.Rebuild(v)
-		} else {
-			_ = index.AppendHotRecords(v, hotRel, startIdx, newRecs)
+	// Route turns deterministically by cwd + industry terminology keywords when not inside an explicit project vault
+	if v.Scope == "project" {
+		appendArchivedChatBatch(v, newRecs)
+		return writeJSON(stdout, noop)
+	}
+
+	// Check if cwd matches a hard route first; otherwise route each turn by terminology keywords!
+	if _, routedByCWD, _ := vault.MatchRouteVault(in.CWD, ""); routedByCWD != nil {
+		appendArchivedChatBatch(routedByCWD, newRecs)
+		return writeJSON(stdout, noop)
+	}
+
+	// Group turns by keyword-routed vault (defaults to v)
+	byTarget := make(map[string]*vault.Vault)
+	recsByTarget := make(map[string][]model.Record)
+	var targetKeys []string
+	for _, rec := range newRecs {
+		target := v
+		if _, rv, _ := vault.MatchRouteVault("", rec.Content); rv != nil {
+			target = rv
 		}
+		key := strings.ToLower(filepath.Clean(target.RootDir))
+		if _, ok := byTarget[key]; !ok {
+			byTarget[key] = target
+			targetKeys = append(targetKeys, key)
+		}
+		recsByTarget[key] = append(recsByTarget[key], rec)
+	}
+	for _, key := range targetKeys {
+		appendArchivedChatBatch(byTarget[key], recsByTarget[key])
 	}
 
 	return writeJSON(stdout, noop)
+}
+
+func appendArchivedChatBatch(target *vault.Vault, recs []model.Record) {
+	filtered := filterNewTranscriptRecords(target, recs)
+	if len(filtered) == 0 {
+		return
+	}
+	hotPath := pack.HotFilePathNS(target.RootDir, vault.NSChat, target.Config.DeviceID)
+	startIdx := pack.CountHotLines(hotPath)
+	if _, err := pack.AppendHot(target.RootDir, target.Config.DeviceID, filtered); err == nil {
+		hotRel := filepath.ToSlash(filepath.Join("hot", filepath.Base(hotPath)))
+		sealRes, _ := pack.Seal(target.RootDir, target.Config, false)
+		if len(sealRes.CreatedPacks) > 0 {
+			_, _ = index.Rebuild(target)
+		} else {
+			_ = index.AppendHotRecords(target, hotRel, startIdx, filtered)
+		}
+	}
 }
 
 func shortConvID(id string) string {

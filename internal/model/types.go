@@ -48,9 +48,10 @@ type Pin struct {
 	Vault    string // "global" or "project"
 }
 
-// Record represents a lossless record stored in hot/*.jsonl or sealed packs/*.zstpack
+// Record represents a lossless record stored in hot/*.jsonl or sealed packs/<ns>/*.zstpack
 type Record struct {
 	RefID         string   `json:"ref_id"`
+	Namespace     string   `json:"namespace,omitempty"`       // chat | stash | notes | kb (default inferred from source_type)
 	TS            int64    `json:"ts"`
 	SourceType    string   `json:"source_type"`               // chat | doc | book | table | asset | note | stash
 	SourcePath    string   `json:"source_path,omitempty"`     // original file path or relative path
@@ -111,8 +112,9 @@ type AssetSidecar struct {
 // PackEntry describes one sealed .zstpack in packs/manifest.json
 type PackEntry struct {
 	PackID     string `json:"pack_id"`
-	PackFile   string `json:"pack_file"`   // e.g. p-20261128-a1b2.zstpack
-	BlocksFile string `json:"blocks_file"` // e.g. p-20261128-a1b2.blocks.bin
+	Namespace  string `json:"namespace,omitempty"` // chat | stash | notes | kb | default
+	PackFile   string `json:"pack_file"`           // relative under packs/, e.g. kb/p-20261130-a1b2.zstpack
+	BlocksFile string `json:"blocks_file"`         // relative under packs/, e.g. kb/p-20261130-a1b2.blocks.bin
 	BlockCount int    `json:"block_count"`
 	ItemCount  int    `json:"item_count"`
 	RawBytes   int64  `json:"raw_bytes"`

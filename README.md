@@ -81,7 +81,24 @@ lbm config show
 >
 > **多机同步零操作**：无论是通过网盘同步盘（OneDrive / 坚果云 / iCloud / Syncthing）同步，还是通过 `lbm sync --pull` / `lbm sync --push` 走私有 Git 仓库同步，只要其他电脑同步过来新的分片文件或压缩包，`lbm` 都会在查询前自动检测变动并毫秒级刷新本地索引。
 
-### 方式 C：为单个业务项目建独立「项目子脑」（团队共享 / 专项隔离）
+### 方式 C：多箱联邦挂载（工作脑 + 生活脑物理隔离，检索打通，按目录与业务术语自动分流）
+如果你同时需要**个人生活脑**和**公司工作脑**，可以把它们设为两个独立的本地目录，读的时候联邦全打通，写的时候由 Go 内核按工作目录和行业术语自动路由（不依赖底层模型强弱）：
+
+```bash
+# 1. 挂载生活脑（设为默认）与工作脑（配好行业术语词表）
+lbm config add-vault life /path/to/memory-brain --init --default
+lbm config add-vault work /path/to/work-brain --init --keywords "BMS,PCS,MPPT,储能,售电"
+
+# 2. 添加工作目录硬路由（在该目录下所有写入自动进 work 箱）
+lbm config add-route "/path/to/work-docs/**" work
+
+# 3. 查看全部已挂载箱子、术语词表与目录路由
+lbm config show
+```
+
+> 每个箱子内部均按 **4 个固定物理抽屉**（`chat` / `stash` / `notes` / `kb`）分目录封块，互不串扰；`lbm search` 与 `lbm recall` 默认跨所有已挂载箱子联邦查询，加 `--vault life` 或 `--vault work` 可随时隔离。
+
+### 方式 D：为单个业务项目建独立「项目子脑」（团队共享 / 专项隔离）
 如果你希望某个具体工作项目（如代码库、千表分级、财务归档、长篇翻译）拥有独立记忆库：
 
 ```bash
@@ -99,16 +116,23 @@ lbm init --name your-work-project --no-inherit --with-hooks
 
 | 命令 | 作用 | 常用示例 |
 |---|---|---|
-| `lbm config` | 查看或修改本机指向的全局记忆目录 | `lbm config show` / `lbm config set-global <dir>` |
+| `lbm config` | 管理多箱联邦挂载、目录路由与业务术语词表 | `lbm config show` / `lbm config add-vault work <dir> --keywords "..."` |
 | `lbm init` | 初始化项目子脑或独立全局记忆库 | `lbm init --global --dir <dir>` / `lbm init --with-hooks` |
 | `lbm brief` | 输出置顶铁律 + 进度 + 记忆地图 | `lbm brief` / `lbm brief --project-only` |
 | `lbm pin` | 管理置顶铁律（`always` / `lookup` / `supersede`） | `lbm pin add --file 00-rules.md "规则内容"` |
-| `lbm ingest` | 导入文本、目录、JSONL 批量数据或资产（支持 `--link-only`） | `lbm ingest ./docs --type doc --seal` |
-| `lbm stash` | 管道卸载超长命令输出，仅回显头尾摘要 + `ref_id` | `cmd \| lbm stash --tag log` |
+| `lbm ingest` | 幂等导入文本/目录/JSONL/资产（支持 `--ns`、`--replace`、`--link-only`） | `lbm ingest ./docs --ns kb --replace --seal` |
+| `lbm stash` | 管道卸载超长命令输出到 `stash` 抽屉，仅回显头尾摘要 + `ref_id` | `cmd \| lbm stash --tag log` |
 | `lbm tree` | 按目录/会话层级鸟瞰记忆库结构 | `lbm tree` / `lbm tree --depth 2` |
-| `lbm search` | 毫秒级统一检索（原文/账本/资产/路径/大词典） | `lbm search "关键词" --speaker 成员甲 --type chat` |
-| `lbm recall` | 毫秒解压精确原文，支持邻域跨块拼凑与自动附带术语 | `lbm recall <ref_id...> --around 3` |
+| `lbm search` | 毫秒级联邦统一检索（支持 `--ns`、`--exact`、`--vault`、驼峰/前缀匹配） | `lbm search "MPP" --ns kb` |
+| `lbm recall` | 联邦毫秒解压精确原文，支持邻域跨块拼凑与自动附带术语 | `lbm recall <ref_id...> --around 3` |
 | `lbm ledger` | 通用任务账本与跨工具接力（支持 `depends_on`） | `lbm ledger next --limit 15 --with-content` |
+| `lbm forget` | 可撤回逻辑删除单条或整抽屉（不直接抹杀物理包） | `lbm forget --ns kb` / `lbm forget <ref_id>` |
+| `lbm restore` | 撤回之前的 `forget` 操作 | `lbm restore --ns kb` |
+| `lbm move` | 跨抽屉或跨箱安全搬家（自动给原处打墓碑） | `lbm move <ref_id> --to work/notes` |
+| `lbm compact` | 按抽屉物理重打包瘦身（旧包移入 `.cache/trash/` 兜底） | `lbm compact --ns kb` |
+| `lbm doctor` | 全库冷存完整性体检（逐块解压 + SHA-256 校验） | `lbm doctor --vault life` |
+| `lbm export` | 导出全库或指定抽屉为明文 JSONL 备份 | `lbm export --ns notes -o backup.jsonl` |
+| `lbm grep` | 绕过 FTS5 直接流式解压全包做正则精确扫描 | `lbm grep "MPPT.*功率" --ns kb` |
 | `lbm sync` | 封块压缩 + 重建索引（可选 `--pull` / `--push` 同步 Git） | `lbm sync --seal` / `lbm sync --pull` / `lbm sync --push` |
 | `lbm verify` | 纯代码级验真：核验交付文档中的所有 `ref_id` 与文件哈希 | `lbm verify ./report.md` |
 | `lbm install-hooks` | 安装/更新智能体无感钩子 | `lbm install-hooks all --global` |

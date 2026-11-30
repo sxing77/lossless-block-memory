@@ -23,7 +23,7 @@ import (
 	"github.com/lossless-block-memory/lbm/internal/vault"
 )
 
-const Version = "0.1.0-mvp"
+const Version = "0.2.0"
 
 // Run dispatches CLI arguments and returns a process exit code.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -74,6 +74,20 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdInstallHooks(rest, stdout)
 	case "config":
 		err = cmdConfig(rest, stdout)
+	case "forget":
+		err = cmdForget(rest, stdout)
+	case "restore":
+		err = cmdRestore(rest, stdout)
+	case "move":
+		err = cmdMove(rest, stdout)
+	case "compact":
+		err = cmdCompact(rest, stdout)
+	case "doctor":
+		exitCode, err = cmdDoctor(rest, stdout)
+	case "export":
+		err = cmdExport(rest, stdout)
+	case "grep":
+		err = cmdGrep(rest, stdout)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q (run `lbm help`)\n", cmd)
 		return 2
@@ -107,10 +121,17 @@ Commands:
   ledger    Append-only task queue & decision log (add | import | next | done | decision | status)
   sync           Auto-seal hot logs into immutable .zstpack and rebuild local SQLite FTS5 index (optional --pull/--push)
   verify         Zero-LLM verification of all ref_ids and file hashes cited in a report
+  forget         Reversible logical delete of ref_id(s) or a whole namespace drawer (--ns chat|stash|notes|kb)
+  restore        Undo a previous forget on ref_id(s) or a namespace drawer
+  move           Move record(s) safely to another namespace or mounted vault (--to work/notes)
+  compact        Physically repack namespaces to reclaim tombstones/replaced records (old packs -> .cache/trash)
+  doctor         Full-storage integrity check: decompress every block and verify all SHA-256 checksums
+  export         Export live lossless records as portable JSONL backup (--ns optional)
+  grep           Direct full-pack regex scan bypassing FTS5 for exact verification
   wrap           Transparent command wrapper (passthrough <= threshold, auto-stash > threshold)
   hook           Agent lifecycle hook handler (antigravity|codex|claude)
   install-hooks  Install native lifecycle hooks (antigravity|codex|claude|opencode|all)
-  config         Inspect or point global memory to a decoupled local folder (show | set-global <dir>)`)
+  config         Manage mounted vaults, cwd routes, and terminology keywords (show|set-global|add-vault|add-route|set-keywords)`)
 }
 
 type commonFlags struct {
@@ -639,7 +660,7 @@ func cmdPin(args []string, stdin io.Reader, stdout io.Writer) error {
 func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
 	var cf commonFlags
-	var note, jsonlPath, sourceType, sessionID, speakers, tags, summary, refID, sourcePath, locator, method, status, failReason string
+	var note, jsonlPath, sourceType, nsFlag, sessionID, speakers, tags, summary, refID, sourcePath, locator, method, status, failReason string
 	var desc, prompt, ocrText string
 	var ts int64
 	var seq int
@@ -651,6 +672,7 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	fs.StringVar(&note, "note", "", "Ingest an inline note/text string")
 	fs.StringVar(&jsonlPath, "jsonl", "", "Bulk ingest records from JSONL file (or '-' for stdin)")
 	fs.StringVar(&sourceType, "type", "doc", "Source type: chat|doc|book|table|note|asset")
+	fs.StringVar(&nsFlag, "ns", "", "Fixed namespace drawer: chat|stash|notes|kb (auto-inferred if omitted)")
 	fs.StringVar(&sessionID, "session", "", "Session / book / group identifier")
 	fs.IntVar(&seq, "seq", 0, "Explicit sequence number within session")
 	fs.StringVar(&speakers, "speaker", "", "Comma-separated speakers/entities")
@@ -679,7 +701,20 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 		return err
 	}
 
-	v, err := resolveFromCommon(cf)
+	if nsFlag != "" {
+		validNS, err := vault.NormalizeNamespace(nsFlag, "")
+		if err != nil {
+			return err
+		}
+		nsFlag = validNS
+	}
+
+	cwd, _ := os.Getwd()
+	routeHint := note
+	if routeHint == "" && summary != "" {
+		routeHint = summary
+	}
+	v, _, err := vault.ResolveWriteVault(cf.vaultPath, cf.scope, cwd, routeHint)
 	if err != nil {
 		return err
 	}
@@ -914,6 +949,26 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(recs) == 0 {
 		fmt.Fprintln(stdout, "Ingested 0 records.")
 		return nil
+	}
+
+	// Assign validated namespace drawer to every record (auto-inferred when --ns omitted)
+	for i := range recs {
+		if nsFlag != "" {
+			recs[i].Namespace = nsFlag
+		} else if recs[i].Namespace != "" {
+			if n, err := vault.NormalizeNamespace(recs[i].Namespace, recs[i].SourceType); err == nil {
+				recs[i].Namespace = n
+			} else {
+				recs[i].Namespace = vault.InferNamespace(recs[i].SourceType)
+			}
+		} else {
+			// Inline --note defaults to notes drawer even if --type stayed default "doc"
+			if note != "" && sourceType == "doc" {
+				recs[i].Namespace = vault.NSNotes
+			} else {
+				recs[i].Namespace = vault.InferNamespace(recs[i].SourceType)
+			}
+		}
 	}
 
 	// Idempotent deduplication by ref_id (prevents physical & FTS bloat on repeated ingestion)
@@ -1198,11 +1253,12 @@ func cmdTree(args []string, stdout io.Writer) error {
 func cmdSearch(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	var cf commonFlags
-	var filterQuery, types, speakers, tags, status, session, sinceStr, untilStr string
+	var filterQuery, nsFlag, types, speakers, tags, status, session, sinceStr, untilStr string
 	var limit int
 	var flat, exact bool
 	bindCommonFlags(fs, &cf)
 	fs.StringVar(&filterQuery, "filter", "", "Secondary FTS filter expression (ANDed with query)")
+	fs.StringVar(&nsFlag, "ns", "", "Filter by namespace drawer (chat|stash|notes|kb)")
 	fs.StringVar(&types, "type", "", "Comma-separated source types (chat,doc,book,table,asset,ledger,decision,pin,stash)")
 	fs.StringVar(&speakers, "speaker", "", "Comma-separated speaker/entity names")
 	fs.StringVar(&tags, "tag", "", "Comma-separated tags")
@@ -1217,15 +1273,19 @@ func cmdSearch(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	v, err := resolveFromCommon(cf)
-	if err != nil {
-		return err
+	if nsFlag != "" {
+		cleanNS, err := vault.NormalizeNamespace(nsFlag, "")
+		if err != nil {
+			return err
+		}
+		nsFlag = cleanNS
 	}
 
 	opts := index.SearchOptions{
 		Query:     strings.Join(fs.Args(), " "),
 		Filter:    filterQuery,
 		Exact:     exact,
+		Namespace: nsFlag,
 		Types:     splitCSV(types),
 		Speakers:  splitCSV(speakers),
 		Tags:      splitCSV(tags),
@@ -1245,7 +1305,27 @@ func cmdSearch(args []string, stdout io.Writer) error {
 		}
 	}
 
-	res, err := index.Search(v, opts)
+	var res index.SearchResult
+	var err error
+	if cf.vaultPath != "" {
+		v, verr := resolveFromCommon(cf)
+		if verr != nil {
+			return verr
+		}
+		res, err = index.Search(v, opts)
+	} else {
+		// Federated search across project vault (if any) + all mounted readable vaults (e.g. life + work)!
+		vaults := resolveReadVaults(cf.scope)
+		if len(vaults) == 0 {
+			v, verr := resolveFromCommon(cf)
+			if verr != nil {
+				return verr
+			}
+			res, err = index.Search(v, opts)
+		} else {
+			res, err = index.SearchFederated(vaults, opts)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -1281,8 +1361,43 @@ func cmdSearch(args []string, stdout io.Writer) error {
 	return nil
 }
 
+func resolveReadVaults(scope string) []vault.NamedVault {
+	var out []vault.NamedVault
+	seen := make(map[string]bool)
+	add := func(alias string, v *vault.Vault) {
+		if v == nil {
+			return
+		}
+		key := strings.ToLower(filepath.Clean(v.RootDir))
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, vault.NamedVault{Alias: alias, Vault: v})
+	}
+	if scope != "global" {
+		if cwd, err := os.Getwd(); err == nil {
+			if pv, err := vault.FindProject(cwd); err == nil {
+				add("project", pv)
+				if scope == "project" || !pv.Config.InheritGlobal {
+					return out
+				}
+			}
+		}
+	}
+	if scope != "project" {
+		for _, nv := range vault.OpenMountedVaults() {
+			add(nv.Alias, nv.Vault)
+		}
+	}
+	return out
+}
+
 func printHitLine(w io.Writer, h index.SearchHit) {
 	meta := h.SourceType
+	if h.Namespace != "" && h.Namespace != h.SourceType {
+		meta = h.Namespace + "/" + h.SourceType
+	}
 	if h.SourcePath != "" {
 		meta += " | " + h.SourcePath
 	}
@@ -1301,7 +1416,11 @@ func printHitLine(w io.Writer, h index.SearchHit) {
 	if snippet == "" {
 		snippet = h.Preview
 	}
-	fmt.Fprintf(w, "   - [%s] (%s) %s\n", h.RefID, meta, snippet)
+	refLabel := h.RefID
+	if h.VaultAlias != "" && h.VaultAlias != "project" && h.VaultAlias != "global" {
+		refLabel = h.VaultAlias + ":" + h.RefID
+	}
+	fmt.Fprintf(w, "   - [%s] (%s) %s\n", refLabel, meta, snippet)
 }
 
 // ---------- 8. recall ----------
@@ -1320,14 +1439,52 @@ func cmdRecall(args []string, stdout io.Writer) error {
 	if fs.NArg() == 0 {
 		return fmt.Errorf("usage: lbm recall <ref_id...> [--around N]")
 	}
-	v, err := resolveFromCommon(cf)
-	if err != nil {
-		return err
-	}
-
-	res, err := index.Recall(v, fs.Args(), around, !noLookup)
-	if err != nil {
-		return err
+	var res index.RecallResult
+	if cf.vaultPath != "" {
+		v, err := resolveFromCommon(cf)
+		if err != nil {
+			return err
+		}
+		res, err = index.Recall(v, fs.Args(), around, !noLookup)
+		if err != nil {
+			return err
+		}
+	} else {
+		// Federated recall: automatically locate which mounted vault holds the ref_ids
+		vaults := resolveReadVaults(cf.scope)
+		if len(vaults) <= 1 {
+			v, err := resolveFromCommon(cf)
+			if err != nil {
+				return err
+			}
+			res, err = index.Recall(v, fs.Args(), around, !noLookup)
+			if err != nil {
+				return err
+			}
+		} else {
+			var lastErr error
+			foundAny := false
+			for _, id := range fs.Args() {
+				matched := false
+				for _, nv := range vaults {
+					sub, err := index.Recall(nv.Vault, []string{id}, around, !noLookup)
+					if err == nil {
+						res.Segments = append(res.Segments, sub.Segments...)
+						res.MatchedLookups = append(res.MatchedLookups, sub.MatchedLookups...)
+						matched = true
+						foundAny = true
+						break
+					}
+					lastErr = err
+				}
+				if !matched {
+					return fmt.Errorf("ref_id %q not found in any mounted vault: %v", id, lastErr)
+				}
+			}
+			if !foundAny && lastErr != nil {
+				return lastErr
+			}
+		}
 	}
 	if cf.asJSON {
 		return writeJSON(stdout, res)
@@ -1784,11 +1941,95 @@ func cmdConfig(args []string, stdout io.Writer) error {
 		source := "default (~/.lbm/global)"
 		if envVal != "" {
 			source = "env $LBM_GLOBAL_DIR"
-		} else if uc.GlobalDir != "" {
+		} else if uc.DefaultVault != "" || uc.GlobalDir != "" {
 			source = "~/.lbm/config.yaml"
 		}
-		fmt.Fprintf(stdout, "Active global memory folder: %s\n", gdir)
+		fmt.Fprintf(stdout, "Active default global memory folder: %s\n", gdir)
 		fmt.Fprintf(stdout, "Resolved via: %s\n", source)
+		if len(uc.Vaults) > 0 {
+			fmt.Fprintln(stdout, "\nMounted Vaults (federated read):")
+			var names []string
+			for k := range uc.Vaults {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			for _, k := range names {
+				ve := uc.Vaults[k]
+				defMark := ""
+				if k == uc.DefaultVault {
+					defMark = " [default]"
+				}
+				kwStr := ""
+				if len(ve.Keywords) > 0 {
+					kwStr = " | keywords=" + strings.Join(ve.Keywords, ",")
+				}
+				fmt.Fprintf(stdout, "  - %s%s: %s (read=%v%s)\n", k, defMark, ve.Path, ve.Readable(), kwStr)
+			}
+		}
+		if len(uc.Routes) > 0 {
+			fmt.Fprintln(stdout, "\nDirectory Write Routes:")
+			for _, r := range uc.Routes {
+				fmt.Fprintf(stdout, "  - %s -> %s\n", r.Match, r.Vault)
+			}
+		}
+		return nil
+
+	case "add-vault":
+		fs := flag.NewFlagSet("config add-vault", flag.ContinueOnError)
+		var doInit, setDefault bool
+		var keywords string
+		fs.BoolVar(&doInit, "init", false, "Initialize vault folder if not yet initialized")
+		fs.BoolVar(&setDefault, "default", false, "Set as default write vault")
+		fs.StringVar(&keywords, "keywords", "", "Comma-separated industry terminology keywords for auto-routing")
+		if err := parseFlagsFlexible(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 2 {
+			return fmt.Errorf("usage: lbm config add-vault <name> <dir> [--init] [--default] [--keywords 'BMS,PCS,MPPT']")
+		}
+		name := fs.Arg(0)
+		dir := fs.Arg(1)
+		absDir, err := vault.AddVault(name, dir, splitCSV(keywords), setDefault)
+		if err != nil {
+			return err
+		}
+		if doInit {
+			v, err := vault.Init(absDir, name, "global", false)
+			if err != nil {
+				return err
+			}
+			_, _ = index.Rebuild(v)
+		}
+		fmt.Fprintf(stdout, "Mounted vault %q -> %s\n", name, absDir)
+		return nil
+
+	case "add-route":
+		fs := flag.NewFlagSet("config add-route", flag.ContinueOnError)
+		if err := parseFlagsFlexible(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 2 {
+			return fmt.Errorf("usage: lbm config add-route <dir-pattern> <vault-name>")
+		}
+		if err := vault.AddRoute(fs.Arg(0), fs.Arg(1)); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Added route: %s -> %s\n", fs.Arg(0), fs.Arg(1))
+		return nil
+
+	case "set-keywords":
+		fs := flag.NewFlagSet("config set-keywords", flag.ContinueOnError)
+		if err := parseFlagsFlexible(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 2 {
+			return fmt.Errorf("usage: lbm config set-keywords <vault-name> <kw1,kw2,...>")
+		}
+		kws := splitCSV(fs.Arg(1))
+		if err := vault.SetVaultKeywords(fs.Arg(0), kws); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Updated terminology routing keywords for %q: %s\n", fs.Arg(0), strings.Join(kws, ", "))
 		return nil
 
 	case "set-global":

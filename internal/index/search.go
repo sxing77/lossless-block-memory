@@ -16,19 +16,22 @@ type SearchOptions struct {
 	RawFTSQuery string   // optional pre-built FTS5 MATCH expression (bypasses BuildFTSQuery)
 	Filter      string   // optional secondary FTS query (ANDed with Query)
 	Exact       bool     // disable automatic ASCII prefix expansion
+	Namespace   string   // optional namespace filter: chat | stash | notes | kb
 	Types       []string // source_type filter (e.g. chat, book, table, asset, ledger, decision, pin)
-	Speakers   []string // speakers filter (matches if any or all; we match ANY speaker listed if comma-separated, or exact substring)
-	Tags       []string // tag filter
-	Status     string   // ok | unreadable | "" (all)
-	Session    string   // session_id prefix/exact filter
-	SinceTS    int64
-	UntilTS    int64
-	Limit      int
-	Clustered  bool
+	Speakers    []string // speakers filter (matches if any or all; we match ANY speaker listed if comma-separated, or exact substring)
+	Tags        []string // tag filter
+	Status      string   // ok | unreadable | "" (all)
+	Session     string   // session_id prefix/exact filter
+	SinceTS     int64
+	UntilTS     int64
+	Limit       int
+	Clustered   bool
 }
 
 type SearchHit struct {
 	RefID         string  `json:"ref_id"`
+	VaultAlias    string  `json:"vault,omitempty"`
+	Namespace     string  `json:"namespace,omitempty"`
 	Kind          string  `json:"kind"`
 	TS            int64   `json:"ts"`
 	SourceType    string  `json:"source_type"`
@@ -102,6 +105,11 @@ func Search(v *vault.Vault, opts SearchOptions) (SearchResult, error) {
 		where = append(where, "c.source_type IN ("+strings.Join(ph, ",")+")")
 	}
 
+	if opts.Namespace != "" {
+		where = append(where, "c.namespace = ?")
+		args = append(args, strings.ToLower(strings.TrimSpace(opts.Namespace)))
+	}
+
 	if opts.Status != "" {
 		where = append(where, "c.status = ?")
 		args = append(args, opts.Status)
@@ -165,7 +173,7 @@ func Search(v *vault.Vault, opts SearchOptions) (SearchResult, error) {
 
 	if useFTS {
 		sqlQuery = fmt.Sprintf(`
-SELECT c.ref_id, c.kind, c.ts, c.source_type, c.source_path, c.locator,
+SELECT c.ref_id, c.kind, c.namespace, c.ts, c.source_type, c.source_path, c.locator,
        c.extract_method, c.extract_conf, c.status, c.fail_reason,
        c.session_id, c.seq, c.speakers, c.tags, c.summary, c.preview,
        bm25(chunks_fts) AS score
@@ -176,7 +184,7 @@ ORDER BY score ASC, c.ts DESC
 LIMIT ?`, whereClause)
 	} else {
 		sqlQuery = fmt.Sprintf(`
-SELECT c.ref_id, c.kind, c.ts, c.source_type, c.source_path, c.locator,
+SELECT c.ref_id, c.kind, c.namespace, c.ts, c.source_type, c.source_path, c.locator,
        c.extract_method, c.extract_conf, c.status, c.fail_reason,
        c.session_id, c.seq, c.speakers, c.tags, c.summary, c.preview,
        0.0 AS score
@@ -213,7 +221,7 @@ func scanHits(rows *sql.Rows) ([]SearchHit, error) {
 	for rows.Next() {
 		var h SearchHit
 		if err := rows.Scan(
-			&h.RefID, &h.Kind, &h.TS, &h.SourceType, &h.SourcePath, &h.Locator,
+			&h.RefID, &h.Kind, &h.Namespace, &h.TS, &h.SourceType, &h.SourcePath, &h.Locator,
 			&h.ExtractMethod, &h.ExtractConf, &h.Status, &h.FailReason,
 			&h.SessionID, &h.Seq, &h.Speakers, &h.Tags, &h.Summary, &h.Preview,
 			&h.Score,
@@ -223,6 +231,67 @@ func scanHits(rows *sql.Rows) ([]SearchHit, error) {
 		hits = append(hits, h)
 	}
 	return hits, rows.Err()
+}
+
+// SearchFederated executes Search across multiple mounted vaults, merges hits by BM25 score & recency,
+// and tags each hit with its source VaultAlias so agents know whether a hit came from `life`, `work`, or `project`.
+func SearchFederated(vaults []vault.NamedVault, opts SearchOptions) (SearchResult, error) {
+	if len(vaults) == 0 {
+		return SearchResult{}, fmt.Errorf("no vaults available to search")
+	}
+	if len(vaults) == 1 {
+		res, err := Search(vaults[0].Vault, opts)
+		if err != nil {
+			return SearchResult{}, err
+		}
+		for i := range res.Hits {
+			res.Hits[i].VaultAlias = vaults[0].Alias
+		}
+		for ci := range res.Clusters {
+			for hi := range res.Clusters[ci].Hits {
+				res.Clusters[ci].Hits[hi].VaultAlias = vaults[0].Alias
+			}
+		}
+		return res, nil
+	}
+
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 30
+	}
+	subOpts := opts
+	subOpts.Clustered = false
+
+	var merged []SearchHit
+	for _, nv := range vaults {
+		res, err := Search(nv.Vault, subOpts)
+		if err != nil {
+			continue
+		}
+		for _, h := range res.Hits {
+			h.VaultAlias = nv.Alias
+			merged = append(merged, h)
+		}
+	}
+
+	sort.SliceStable(merged, func(i, j int) bool {
+		if merged[i].Score != merged[j].Score {
+			return merged[i].Score < merged[j].Score // BM25 in SQLite FTS5: lower (more negative) is better
+		}
+		return merged[i].TS > merged[j].TS
+	})
+	if len(merged) > limit {
+		merged = merged[:limit]
+	}
+
+	out := SearchResult{
+		TotalHits: len(merged),
+		Hits:      merged,
+	}
+	if opts.Clustered {
+		out.Clusters = clusterHits(merged)
+	}
+	return out, nil
 }
 
 func clusterHits(hits []SearchHit) []SearchCluster {

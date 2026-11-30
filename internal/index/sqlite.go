@@ -50,6 +50,7 @@ func initSchema(db *sql.DB) error {
 CREATE TABLE IF NOT EXISTS chunks (
     ref_id         TEXT PRIMARY KEY,
     kind           TEXT NOT NULL,
+    namespace      TEXT DEFAULT 'kb',
     pack_file      TEXT NOT NULL,
     block_idx      INTEGER NOT NULL,
     item_idx       INTEGER NOT NULL,
@@ -86,8 +87,19 @@ CREATE TABLE IF NOT EXISTS meta_kv (
     v TEXT
 );
 `
-	_, err := db.Exec(schema)
-	return err
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	// Seamless migration for pre-v0.2 index.sqlite databases lacking `namespace` column
+	var colCount int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('chunks') WHERE name = 'namespace'`).Scan(&colCount)
+	if colCount == 0 {
+		if _, err := db.Exec(`ALTER TABLE chunks ADD COLUMN namespace TEXT DEFAULT 'kb'`); err != nil {
+			return err
+		}
+	}
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_chunks_ns ON chunks(namespace)`)
+	return nil
 }
 
 // RebuildStats summarizes a full index rebuild.
@@ -128,10 +140,10 @@ func Rebuild(v *vault.Vault) (RebuildStats, error) {
 
 	stmtChunk, err := tx.Prepare(`
 INSERT OR REPLACE INTO chunks (
-    ref_id, kind, pack_file, block_idx, item_idx, ts, source_type, source_path,
+    ref_id, kind, namespace, pack_file, block_idx, item_idx, ts, source_type, source_path,
     locator, extract_method, extract_conf, status, fail_reason, session_id, seq,
     speakers, tags, summary, content_sha256, preview
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return RebuildStats{}, err
 	}
@@ -149,16 +161,27 @@ INSERT OR REPLACE INTO chunks (
 	}
 	defer stmtFTS.Close()
 
+	tombstones, err := vault.LoadTombstones(v)
+	if err != nil {
+		return RebuildStats{}, err
+	}
+
 	// Track ref_id -> chunks_fts rowid in memory for O(1) deduplication (avoids O(N^2) UNINDEXED scan)
 	ftsRowIDs := make(map[string]int64)
 	var stats RebuildStats
 
 	insertRow := func(
-		refID, kind, packFile string, blockIdx, itemIdx int,
+		refID, kind, namespace, packFile string, blockIdx, itemIdx int,
 		ts int64, sourceType, sourcePath, locator, method string, conf float64,
 		status, failReason, sessionID string, seq int,
 		speakers, tags, summary, sha, preview, indexText string,
 	) error {
+		if namespace == "" {
+			namespace = vault.InferNamespace(sourceType)
+		}
+		if (kind == "pack" || kind == "hot") && tombstones.IsDeleted(refID, namespace, ts) {
+			return nil
+		}
 		if status == "" {
 			status = "ok"
 		}
@@ -166,7 +189,7 @@ INSERT OR REPLACE INTO chunks (
 			stats.Unreadable++
 		}
 		if _, err := stmtChunk.Exec(
-			refID, kind, packFile, blockIdx, itemIdx, ts, sourceType, sourcePath,
+			refID, kind, namespace, packFile, blockIdx, itemIdx, ts, sourceType, sourcePath,
 			locator, method, conf, status, failReason, sessionID, seq,
 			speakers, tags, summary, sha, preview,
 		); err != nil {
@@ -188,8 +211,8 @@ INSERT OR REPLACE INTO chunks (
 		return nil
 	}
 
-	// 1. Sealed packs/*.zstpack
-	manifest, err := pack.LoadManifest(v.RootDir)
+	// 1. Sealed packs discovered directly from packs/ & packs/<ns>/ (zero reliance on manifest.json!)
+	discoveredPacks, err := pack.DiscoverPacks(v.RootDir)
 	if err != nil {
 		return RebuildStats{}, err
 	}
@@ -199,13 +222,16 @@ INSERT OR REPLACE INTO chunks (
 	}
 	defer reader.Close()
 
-	for _, pe := range manifest.Packs {
-		err := reader.IterPack(pe.PackFile, func(blockIdx, itemIdx int, rec model.Record) error {
+	for _, dp := range discoveredPacks {
+		err := reader.IterPack(dp.PackFile, func(blockIdx, itemIdx int, rec model.Record) error {
+			if rec.Namespace == "" && dp.Namespace != "" && dp.Namespace != "default" {
+				rec.Namespace = dp.Namespace
+			}
 			stats.PackItems++
-			return insertRecord(insertRow, "pack", pe.PackFile, blockIdx, itemIdx, rec)
+			return insertRecord(insertRow, "pack", dp.PackFile, blockIdx, itemIdx, rec)
 		})
 		if err != nil {
-			return RebuildStats{}, fmt.Errorf("index pack %s: %w", pe.PackFile, err)
+			return RebuildStats{}, fmt.Errorf("index pack %s: %w", dp.PackFile, err)
 		}
 	}
 
@@ -272,7 +298,7 @@ INSERT OR REPLACE INTO chunks (
 		}
 		stats.LedgerItems++
 		if err := insertRow(
-			ev.ID, "ledger", lfe.RelFile, -1, lfe.ItemIdx,
+			ev.ID, "ledger", "notes", lfe.RelFile, -1, lfe.ItemIdx,
 			ev.TS, stype, lfe.RelFile, ev.TaskID, "manual", 1.0,
 			"ok", "", "ledger/"+ev.Kind, lfe.ItemIdx,
 			ev.Agent, ev.Kind+","+ev.Status, truncatePreview(summary, 160), "",
@@ -309,7 +335,7 @@ INSERT OR REPLACE INTO chunks (
 		}
 		stats.AssetItems++
 		if err := insertRow(
-			sc.RefID, "asset", filepath.ToSlash(filepath.Join("assets", "sidecars", sc.SHA256+".json")), -1, i,
+			sc.RefID, "asset", "kb", filepath.ToSlash(filepath.Join("assets", "sidecars", sc.SHA256+".json")), -1, i,
 			sc.CreatedAt, "asset", sc.SourcePath, sc.MediaType, sc.ExtractMethod, sc.ExtractConf,
 			sc.Status, sc.FailReason, filepath.ToSlash(filepath.Dir(sc.SourcePath)), i,
 			"", strings.Join(sc.Tags, ","), truncatePreview(summary, 160), sc.SHA256,
@@ -335,7 +361,7 @@ INSERT OR REPLACE INTO chunks (
 			refID := fmt.Sprintf("pin_%s_%d", p.Meta.ID, lineNo+1)
 			stats.PinItems++
 			if err := insertRow(
-				refID, "pin_lookup", p.RelPath, -1, lineNo,
+				refID, "pin_lookup", "notes", p.RelPath, -1, lineNo,
 				0, "pin", p.RelPath, fmt.Sprintf("L%d", lineNo+1), "manual", 1.0,
 				"ok", "", p.Meta.ID, lineNo+1,
 				p.Meta.Author, strings.Join(p.Meta.Tags, ","), truncatePreview(line, 160), "",
@@ -360,9 +386,13 @@ INSERT OR REPLACE INTO chunks (
 }
 
 func insertRecord(
-	fn func(refID, kind, packFile string, blockIdx, itemIdx int, ts int64, sourceType, sourcePath, locator, method string, conf float64, status, failReason, sessionID string, seq int, speakers, tags, summary, sha, preview, indexText string) error,
+	fn func(refID, kind, namespace, packFile string, blockIdx, itemIdx int, ts int64, sourceType, sourcePath, locator, method string, conf float64, status, failReason, sessionID string, seq int, speakers, tags, summary, sha, preview, indexText string) error,
 	kind, packFile string, blockIdx, itemIdx int, rec model.Record,
 ) error {
+	ns := rec.Namespace
+	if ns == "" {
+		ns = vault.InferNamespace(rec.SourceType)
+	}
 	speakers := strings.Join(rec.Speakers, ",")
 	tags := strings.Join(rec.Tags, ",")
 	summary := rec.Summary
@@ -385,7 +415,7 @@ func insertRecord(
 		preview = summary
 	}
 	return fn(
-		rec.RefID, kind, packFile, blockIdx, itemIdx,
+		rec.RefID, kind, ns, packFile, blockIdx, itemIdx,
 		rec.TS, rec.SourceType, rec.SourcePath, rec.Locator, rec.ExtractMethod, conf,
 		rec.Status, rec.FailReason, rec.SessionID, rec.Seq,
 		speakers, tags, truncatePreview(summary, 160), rec.ContentSHA256, preview, indexText,
@@ -429,19 +459,21 @@ func isVaultNewerThan(rootDir string, dbModTime time.Time) bool {
 		"packs",
 		filepath.Join("assets", "sidecars"),
 	}
+	newer := false
 	for _, rel := range dirs {
 		full := filepath.Join(rootDir, rel)
-		entries, err := os.ReadDir(full)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
+		_ = filepath.WalkDir(full, func(_ string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() || newer {
+				return nil
 			}
-			if info, err := e.Info(); err == nil && info.ModTime().After(dbModTime) {
-				return true
+			if info, err := d.Info(); err == nil && info.ModTime().After(dbModTime) {
+				newer = true
+				return filepath.SkipAll
 			}
+			return nil
+		})
+		if newer {
+			return true
 		}
 	}
 	return false
@@ -467,10 +499,10 @@ func AppendHotRecords(v *vault.Vault, hotRelFile string, startItemIdx int, recs 
 
 	stmtChunk, err := tx.Prepare(`
 INSERT OR REPLACE INTO chunks (
-    ref_id, kind, pack_file, block_idx, item_idx, ts, source_type, source_path,
+    ref_id, kind, namespace, pack_file, block_idx, item_idx, ts, source_type, source_path,
     locator, extract_method, extract_conf, status, fail_reason, session_id, seq,
     speakers, tags, summary, content_sha256, preview
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -489,16 +521,19 @@ INSERT OR REPLACE INTO chunks (
 	defer stmtFTS.Close()
 
 	insertRow := func(
-		refID, kind, packFile string, blockIdx, itemIdx int,
+		refID, kind, namespace, packFile string, blockIdx, itemIdx int,
 		ts int64, sourceType, sourcePath, locator, method string, conf float64,
 		status, failReason, sessionID string, seq int,
 		speakers, tags, summary, sha, preview, indexText string,
 	) error {
+		if namespace == "" {
+			namespace = vault.InferNamespace(sourceType)
+		}
 		if status == "" {
 			status = "ok"
 		}
 		if _, err := stmtChunk.Exec(
-			refID, kind, packFile, blockIdx, itemIdx, ts, sourceType, sourcePath,
+			refID, kind, namespace, packFile, blockIdx, itemIdx, ts, sourceType, sourcePath,
 			locator, method, conf, status, failReason, sessionID, seq,
 			speakers, tags, summary, sha, preview,
 		); err != nil {

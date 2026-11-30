@@ -222,10 +222,23 @@ func handleCCUserPrompt(v *vault.Vault, in claudeCodexHookInput, projectOnly boo
 		}
 	}
 
-	searchAndFilter(v, v.Scope)
-	if v.Scope == "project" && !projectOnly && v.Config.InheritGlobal {
-		if gv, err := vault.OpenGlobal(); err == nil && gv != nil {
-			searchAndFilter(gv, "global")
+	seenVault := make(map[string]bool)
+	runSearch := func(target *vault.Vault, scopeTag string) {
+		if target == nil {
+			return
+		}
+		key := strings.ToLower(filepath.Clean(target.RootDir))
+		if seenVault[key] {
+			return
+		}
+		seenVault[key] = true
+		searchAndFilter(target, scopeTag)
+	}
+
+	runSearch(v, v.Scope)
+	if !projectOnly && (v.Scope == "global" || v.Config.InheritGlobal) {
+		for _, nv := range vault.OpenMountedVaults() {
+			runSearch(nv.Vault, nv.Alias)
 		}
 	}
 	if len(lines) == 0 {
@@ -353,6 +366,7 @@ func handleCCStop(v *vault.Vault, client string, in claudeCodexHookInput, stdout
 		detRef := deterministicTranscriptRefID(client, convID, role, sha)
 		newRecs = append(newRecs, model.Record{
 			RefID:         detRef,
+			Namespace:     vault.NSChat,
 			TS:            now,
 			SourceType:    "chat",
 			SourcePath:    "transcript/" + client + "/" + convID,
@@ -372,21 +386,34 @@ func handleCCStop(v *vault.Vault, client string, in claudeCodexHookInput, stdout
 	cs.TranscriptOffset = info.Size()
 	saveHookState(v.RootDir, st)
 
-	newRecs = filterNewTranscriptRecords(v, newRecs)
 	if len(newRecs) == 0 {
 		return writeJSON(stdout, noop)
 	}
-
-	hotPath := pack.HotFilePath(v.RootDir, v.Config.DeviceID)
-	startIdx := pack.CountHotLines(hotPath)
-	if _, err := pack.AppendHot(v.RootDir, v.Config.DeviceID, newRecs); err == nil {
-		hotRel := filepath.ToSlash(filepath.Join("hot", filepath.Base(hotPath)))
-		sealRes, _ := pack.Seal(v.RootDir, v.Config, false)
-		if len(sealRes.CreatedPacks) > 0 {
-			_, _ = index.Rebuild(v)
-		} else {
-			_ = index.AppendHotRecords(v, hotRel, startIdx, newRecs)
+	if v.Scope == "project" {
+		appendArchivedChatBatch(v, newRecs)
+		return writeJSON(stdout, noop)
+	}
+	if _, routedByCWD, _ := vault.MatchRouteVault(in.CWD, ""); routedByCWD != nil {
+		appendArchivedChatBatch(routedByCWD, newRecs)
+		return writeJSON(stdout, noop)
+	}
+	byTarget := make(map[string]*vault.Vault)
+	recsByTarget := make(map[string][]model.Record)
+	var targetKeys []string
+	for _, rec := range newRecs {
+		target := v
+		if _, rv, _ := vault.MatchRouteVault("", rec.Content); rv != nil {
+			target = rv
 		}
+		key := strings.ToLower(filepath.Clean(target.RootDir))
+		if _, ok := byTarget[key]; !ok {
+			byTarget[key] = target
+			targetKeys = append(targetKeys, key)
+		}
+		recsByTarget[key] = append(recsByTarget[key], rec)
+	}
+	for _, key := range targetKeys {
+		appendArchivedChatBatch(byTarget[key], recsByTarget[key])
 	}
 	return writeJSON(stdout, noop)
 }

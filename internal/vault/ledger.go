@@ -124,7 +124,7 @@ func LoadAllLedgerEvents(v *Vault) ([]LedgerFileEvent, error) {
 
 	var files []string
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") && !strings.HasPrefix(e.Name(), "tombstones-") {
 			files = append(files, e.Name())
 		}
 	}
