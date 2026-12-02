@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/lossless-block-memory/lbm/internal/guard"
 	"github.com/lossless-block-memory/lbm/internal/index"
@@ -179,17 +180,21 @@ func handleCCUserPrompt(v *vault.Vault, in claudeCodexHookInput, projectOnly boo
 		return writeJSON(stdout, map[string]any{})
 	}
 
-	ftsOR, qToks := tokenizer.BuildAutoRecallQuery(prompt)
-	if ftsOR == "" || len(qToks) == 0 {
-		return writeJSON(stdout, map[string]any{})
-	}
+	effectivePrompt := enrichShortPromptWithCWD(prompt, in.CWD)
 
 	var lines []string
+	seenContent := make(map[string]bool)
 	searchAndFilter := func(target *vault.Vault, scopeTag string) {
+		aliases := vault.LoadAliasMap(target)
+		ftsOR, qToks := tokenizer.BuildAutoRecallQueryWithAliases(effectivePrompt, aliases)
+		if ftsOR == "" || len(qToks) == 0 {
+			return
+		}
 		res, err := index.Search(target, index.SearchOptions{
-			RawFTSQuery: ftsOR,
-			Limit:       8,
-			Clustered:   false,
+			RawFTSQuery:       ftsOR,
+			ExcludeNamespaces: []string{vault.NSStash},
+			Limit:             10,
+			Clustered:         false,
 		})
 		if err != nil || len(res.Hits) == 0 {
 			return
@@ -200,6 +205,13 @@ func handleCCUserPrompt(v *vault.Vault, in claudeCodexHookInput, projectOnly boo
 		}
 		added := 0
 		for _, h := range res.Hits {
+			dedupKey := h.ContentSHA256
+			if dedupKey == "" {
+				dedupKey = strings.TrimSpace(h.Preview)
+			}
+			if dedupKey != "" && seenContent[dedupKey] {
+				continue
+			}
 			hay := tokenizer.Normalize(strings.Join([]string{h.SourcePath, h.Speakers, h.Tags, h.Summary, h.Preview}, " "))
 			matched := 0
 			for _, tk := range qToks {
@@ -210,11 +222,22 @@ func handleCCUserPrompt(v *vault.Vault, in claudeCodexHookInput, projectOnly boo
 			if matched < minMatches {
 				continue
 			}
+			if dedupKey != "" {
+				seenContent[dedupKey] = true
+			}
+			dateLabel := "undated"
+			if h.TS > 0 {
+				dateLabel = time.Unix(h.TS, 0).Format("2006-01-02")
+			}
 			snip := h.Summary
 			if snip == "" {
 				snip = h.Preview
 			}
-			lines = append(lines, fmt.Sprintf("- [%s:%s] (%s | %s) %s", scopeTag, h.RefID, h.SourceType, h.SessionID, snip))
+			nsLabel := h.Namespace
+			if nsLabel == "" {
+				nsLabel = h.SourceType
+			}
+			lines = append(lines, fmt.Sprintf("- [%s/%s:%s | %s] (%s) %s", scopeTag, nsLabel, h.RefID, dateLabel, h.SessionID, snip))
 			added++
 			if added >= 4 {
 				break

@@ -120,16 +120,18 @@ lbm init --name your-work-project --no-inherit --with-hooks
 | `lbm init` | 初始化项目子脑或独立全局记忆库 | `lbm init --global --dir <dir>` / `lbm init --with-hooks` |
 | `lbm brief` | 输出置顶铁律 + 进度 + 记忆地图 | `lbm brief` / `lbm brief --project-only` |
 | `lbm pin` | 管理置顶铁律（`always` / `lookup` / `supersede`） | `lbm pin add --file 00-rules.md "规则内容"` |
-| `lbm ingest` | 幂等导入文本/目录/JSONL/资产（支持 `--ns`、`--replace`、`--link-only`） | `lbm ingest ./docs --ns kb --replace --seal` |
+| `lbm ingest` | 幂等导入文本/目录/JSONL/资产（支持 `--ns`、`--replace`、`--supersedes`、`--link-only`） | `lbm ingest --note "新结论" --ns notes --supersedes <旧ref_id>` |
 | `lbm stash` | 管道卸载超长命令输出到 `stash` 抽屉，仅回显头尾摘要 + `ref_id` | `cmd \| lbm stash --tag log` |
 | `lbm tree` | 按目录/会话层级鸟瞰记忆库结构 | `lbm tree` / `lbm tree --depth 2` |
-| `lbm search` | 毫秒级联邦统一检索（支持 `--ns`、`--exact`、`--vault`、驼峰/前缀匹配） | `lbm search "MPP" --ns kb` |
+| `lbm search` | 毫秒级联邦统一检索（抽屉权威加权 + 时间衰减 + 自动去重 + 同义词扩展） | `lbm search "MPP" --ns kb` |
 | `lbm recall` | 联邦毫秒解压精确原文，支持邻域跨块拼凑与自动附带术语 | `lbm recall <ref_id...> --around 3` |
+| `lbm alias` | 零依赖同义词/缩写词表管理（查询与自动召回即时扩展，无需重建索引） | `lbm alias add "储能" "ESS" "BESS"` |
+| `lbm digest` | 打包未提炼的新增对话供 AI 周期蒸馏为 `notes`/`pins`（带水位线） | `lbm digest --since 7d` / `lbm digest --mark-done` |
 | `lbm ledger` | 通用任务账本与跨工具接力（支持 `depends_on`） | `lbm ledger next --limit 15 --with-content` |
 | `lbm forget` | 可撤回逻辑删除单条或整抽屉（不直接抹杀物理包） | `lbm forget --ns kb` / `lbm forget <ref_id>` |
 | `lbm restore` | 撤回之前的 `forget` 操作 | `lbm restore --ns kb` |
 | `lbm move` | 跨抽屉或跨箱安全搬家（自动给原处打墓碑） | `lbm move <ref_id> --to work/notes` |
-| `lbm compact` | 按抽屉物理重打包瘦身（旧包移入 `.cache/trash/` 兜底） | `lbm compact --ns kb` |
+| `lbm compact` | 按抽屉物理重打包瘦身（支持 `--dedup-content` 清理历史重复内容） | `lbm compact --dedup-content` |
 | `lbm doctor` | 全库冷存完整性体检（逐块解压 + SHA-256 校验） | `lbm doctor --vault life` |
 | `lbm export` | 导出全库或指定抽屉为明文 JSONL 备份 | `lbm export --ns notes -o backup.jsonl` |
 | `lbm grep` | 绕过 FTS5 直接流式解压全包做正则精确扫描 | `lbm grep "MPPT.*功率" --ns kb` |

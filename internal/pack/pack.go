@@ -16,6 +16,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/lossless-block-memory/lbm/internal/model"
+	"github.com/lossless-block-memory/lbm/internal/vault"
 )
 
 const ManifestFile = "manifest.json"
@@ -293,9 +294,19 @@ type SealResult struct {
 	PackBytes    int64
 }
 
-// Seal compresses hot/*.jsonl files into immutable .zstpack + .blocks.bin pairs.
+// Seal compresses hot/*.jsonl files into immutable .zstpack + .blocks.bin pairs under a cross-process vault lock.
 // If force is false, it only seals when total hot bytes >= cfg.BlockMaxBytes.
 func Seal(vaultDir string, cfg model.Config, force bool) (SealResult, error) {
+	var res SealResult
+	err := vault.WithLock(vaultDir, 15*time.Second, func() error {
+		var serr error
+		res, serr = sealUnlocked(vaultDir, cfg, force)
+		return serr
+	})
+	return res, err
+}
+
+func sealUnlocked(vaultDir string, cfg model.Config, force bool) (SealResult, error) {
 	hotDir := filepath.Join(vaultDir, "hot")
 	entries, err := os.ReadDir(hotDir)
 	if os.IsNotExist(err) {

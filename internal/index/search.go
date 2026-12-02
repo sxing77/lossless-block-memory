@@ -12,20 +12,21 @@ import (
 )
 
 type SearchOptions struct {
-	Query       string
-	RawFTSQuery string   // optional pre-built FTS5 MATCH expression (bypasses BuildFTSQuery)
-	Filter      string   // optional secondary FTS query (ANDed with Query)
-	Exact       bool     // disable automatic ASCII prefix expansion
-	Namespace   string   // optional namespace filter: chat | stash | notes | kb
-	Types       []string // source_type filter (e.g. chat, book, table, asset, ledger, decision, pin)
-	Speakers    []string // speakers filter (matches if any or all; we match ANY speaker listed if comma-separated, or exact substring)
-	Tags        []string // tag filter
-	Status      string   // ok | unreadable | "" (all)
-	Session     string   // session_id prefix/exact filter
-	SinceTS     int64
-	UntilTS     int64
-	Limit       int
-	Clustered   bool
+	Query             string
+	RawFTSQuery       string   // optional pre-built FTS5 MATCH expression (bypasses BuildFTSQuery)
+	Filter            string   // optional secondary FTS query (ANDed with Query)
+	Exact             bool     // disable automatic ASCII prefix expansion & synonym expansion
+	Namespace         string   // optional namespace filter: chat | stash | notes | kb
+	ExcludeNamespaces []string // optional namespaces to exclude (e.g. ["stash"] in auto-recall)
+	Types             []string // source_type filter (e.g. chat, book, table, asset, ledger, decision, pin)
+	Speakers          []string // speakers filter (matches if any or all; we match ANY speaker listed if comma-separated, or exact substring)
+	Tags              []string // tag filter
+	Status            string   // ok | unreadable | "" (all)
+	Session           string   // session_id prefix/exact filter
+	SinceTS           int64
+	UntilTS           int64
+	Limit             int
+	Clustered         bool
 }
 
 type SearchHit struct {
@@ -47,6 +48,7 @@ type SearchHit struct {
 	Tags          string  `json:"tags,omitempty"`
 	Summary       string  `json:"summary,omitempty"`
 	Preview       string  `json:"preview,omitempty"`
+	ContentSHA256 string  `json:"content_sha256,omitempty"`
 	Score         float64 `json:"score,omitempty"`
 }
 
@@ -75,13 +77,14 @@ func Search(v *vault.Vault, opts SearchOptions) (SearchResult, error) {
 		opts.Limit = 30
 	}
 
+	aliases := vault.LoadAliasMap(v)
 	var ftsParts []string
 	if strings.TrimSpace(opts.RawFTSQuery) != "" {
 		ftsParts = append(ftsParts, "("+opts.RawFTSQuery+")")
-	} else if q := tokenizer.BuildFTSQueryWithOptions(opts.Query, opts.Exact); q != "" {
+	} else if q := tokenizer.BuildFTSQueryWithAliases(opts.Query, opts.Exact, aliases); q != "" {
 		ftsParts = append(ftsParts, "("+q+")")
 	}
-	if fq := tokenizer.BuildFTSQueryWithOptions(opts.Filter, opts.Exact); fq != "" {
+	if fq := tokenizer.BuildFTSQueryWithAliases(opts.Filter, opts.Exact, aliases); fq != "" {
 		ftsParts = append(ftsParts, "("+fq+")")
 	}
 	ftsExpr := strings.Join(ftsParts, " AND ")
@@ -108,6 +111,15 @@ func Search(v *vault.Vault, opts SearchOptions) (SearchResult, error) {
 	if opts.Namespace != "" {
 		where = append(where, "c.namespace = ?")
 		args = append(args, strings.ToLower(strings.TrimSpace(opts.Namespace)))
+	}
+
+	if len(opts.ExcludeNamespaces) > 0 {
+		ph := make([]string, len(opts.ExcludeNamespaces))
+		for i, ns := range opts.ExcludeNamespaces {
+			ph[i] = "?"
+			args = append(args, strings.ToLower(strings.TrimSpace(ns)))
+		}
+		where = append(where, "c.namespace NOT IN ("+strings.Join(ph, ",")+")")
 	}
 
 	if opts.Status != "" {
@@ -171,11 +183,20 @@ func Search(v *vault.Vault, opts SearchOptions) (SearchResult, error) {
 		whereClause = "WHERE " + strings.Join(where, " AND ")
 	}
 
+	// Over-fetch candidates slightly so drawer-authority reranking and content deduplication keep top-K full
+	fetchLimit := opts.Limit * 3
+	if fetchLimit < 60 {
+		fetchLimit = 60
+	}
+	if fetchLimit > 300 {
+		fetchLimit = 300
+	}
+
 	if useFTS {
 		sqlQuery = fmt.Sprintf(`
 SELECT c.ref_id, c.kind, c.namespace, c.ts, c.source_type, c.source_path, c.locator,
        c.extract_method, c.extract_conf, c.status, c.fail_reason,
-       c.session_id, c.seq, c.speakers, c.tags, c.summary, c.preview,
+       c.session_id, c.seq, c.speakers, c.tags, c.summary, c.preview, c.content_sha256,
        bm25(chunks_fts) AS score
 FROM chunks_fts
 JOIN chunks c ON c.ref_id = chunks_fts.ref_id
@@ -186,14 +207,14 @@ LIMIT ?`, whereClause)
 		sqlQuery = fmt.Sprintf(`
 SELECT c.ref_id, c.kind, c.namespace, c.ts, c.source_type, c.source_path, c.locator,
        c.extract_method, c.extract_conf, c.status, c.fail_reason,
-       c.session_id, c.seq, c.speakers, c.tags, c.summary, c.preview,
+       c.session_id, c.seq, c.speakers, c.tags, c.summary, c.preview, c.content_sha256,
        0.0 AS score
 FROM chunks c
 %s
 ORDER BY c.ts DESC, c.ref_id ASC
 LIMIT ?`, whereClause)
 	}
-	args = append(args, opts.Limit)
+	args = append(args, fetchLimit)
 
 	rows, err := db.Query(sqlQuery, args...)
 	if err != nil {
@@ -206,6 +227,20 @@ LIMIT ?`, whereClause)
 		return SearchResult{}, err
 	}
 
+	if useFTS {
+		applyAuthorityAndRecencyBoost(hits, time.Now().Unix())
+		sort.SliceStable(hits, func(i, j int) bool {
+			if hits[i].Score != hits[j].Score {
+				return hits[i].Score < hits[j].Score // lower (more negative) is better
+			}
+			return hits[i].TS > hits[j].TS
+		})
+	}
+	hits = deduplicateSearchHits(hits)
+	if len(hits) > opts.Limit {
+		hits = hits[:opts.Limit]
+	}
+
 	res := SearchResult{
 		TotalHits: len(hits),
 		Hits:      hits,
@@ -216,6 +251,71 @@ LIMIT ?`, whereClause)
 	return res, nil
 }
 
+// applyAuthorityAndRecencyBoost adjusts BM25 scores by drawer authority (pins/decisions > notes > kb > chat > stash)
+// and gentle time-decay (stronger for episodic chat/stash, near-flat for evergreen notes/kb).
+func applyAuthorityAndRecencyBoost(hits []SearchHit, nowTS int64) {
+	for i := range hits {
+		base := -hits[i].Score
+		if base <= 0 {
+			base = 0.01
+		}
+		weight := 1.0
+		switch {
+		case hits[i].Kind == "pin_lookup" || hits[i].SourceType == "decision":
+			weight = 1.75
+		case hits[i].Namespace == "notes":
+			weight = 1.50
+		case hits[i].Namespace == "kb":
+			weight = 1.30
+		case hits[i].Namespace == "chat":
+			weight = 1.00
+		case hits[i].Namespace == "stash":
+			weight = 0.55
+		}
+
+		recency := 1.0
+		if hits[i].TS > 0 && nowTS >= hits[i].TS {
+			ageDays := float64(nowTS-hits[i].TS) / 86400.0
+			if hits[i].Namespace == "chat" || hits[i].Namespace == "stash" {
+				// Episodic content: [0.80, 1.18] — fresh chat clearly beats stale chat without overtaking curated notes/kb.
+				recency = 0.80 + 0.38/(1.0+ageDays/21.0)
+			} else {
+				// Evergreen notes/kb/pins: gentle [0.96, 1.04] freshness tiebreaker.
+				recency = 0.96 + 0.08/(1.0+ageDays/180.0)
+			}
+		}
+		hits[i].Score = -(base * weight * recency)
+	}
+}
+
+// deduplicateSearchHits removes duplicate entries with identical ContentSHA256 (or identical summary+preview
+// for legacy records lacking SHA) while preserving highest-ranked order.
+func deduplicateSearchHits(hits []SearchHit) []SearchHit {
+	if len(hits) <= 1 {
+		return hits
+	}
+	seen := make(map[string]bool, len(hits))
+	out := make([]SearchHit, 0, len(hits))
+	for _, h := range hits {
+		key := ""
+		if h.ContentSHA256 != "" {
+			key = "sha:" + h.ContentSHA256
+		} else if h.Preview != "" {
+			key = "pre:" + strings.TrimSpace(h.Preview)
+		} else if h.Summary != "" {
+			key = "sum:" + strings.TrimSpace(h.Summary)
+		}
+		if key != "" {
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
 func scanHits(rows *sql.Rows) ([]SearchHit, error) {
 	var hits []SearchHit
 	for rows.Next() {
@@ -223,7 +323,7 @@ func scanHits(rows *sql.Rows) ([]SearchHit, error) {
 		if err := rows.Scan(
 			&h.RefID, &h.Kind, &h.Namespace, &h.TS, &h.SourceType, &h.SourcePath, &h.Locator,
 			&h.ExtractMethod, &h.ExtractConf, &h.Status, &h.FailReason,
-			&h.SessionID, &h.Seq, &h.Speakers, &h.Tags, &h.Summary, &h.Preview,
+			&h.SessionID, &h.Seq, &h.Speakers, &h.Tags, &h.Summary, &h.Preview, &h.ContentSHA256,
 			&h.Score,
 		); err != nil {
 			return nil, err
@@ -280,6 +380,7 @@ func SearchFederated(vaults []vault.NamedVault, opts SearchOptions) (SearchResul
 		}
 		return merged[i].TS > merged[j].TS
 	})
+	merged = deduplicateSearchHits(merged)
 	if len(merged) > limit {
 		merged = merged[:limit]
 	}

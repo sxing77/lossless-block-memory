@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/lossless-block-memory/lbm/internal/guard"
 	"github.com/lossless-block-memory/lbm/internal/index"
@@ -237,18 +238,24 @@ func handleAgyPreInvocation(v *vault.Vault, in agyHookInput, projectOnly bool, s
 	cs.LastUserInput = prompt
 	saveHookState(v.RootDir, st)
 
-	ftsOR, qToks := tokenizer.BuildAutoRecallQuery(prompt)
-	if ftsOR == "" || len(qToks) == 0 {
-		return writeJSON(stdout, map[string]any{})
-	}
+	// Enrich short/pronoun follow-ups ("上次那个方案", "之前那个") with current workspace folder name
+	effectivePrompt := enrichShortPromptWithCWD(prompt, in.CWD)
 
-	// Search project vault (and global brain if inherited)
+	// Search project vault (and all mounted vaults if inherited), excluding noisy `stash` logs,
+	// expanding aliases.yaml synonyms, deduplicating identical content, and stamping [YYYY-MM-DD] dates!
 	var lines []string
+	seenContent := make(map[string]bool)
 	searchAndFilter := func(target *vault.Vault, scopeTag string) {
+		aliases := vault.LoadAliasMap(target)
+		ftsOR, qToks := tokenizer.BuildAutoRecallQueryWithAliases(effectivePrompt, aliases)
+		if ftsOR == "" || len(qToks) == 0 {
+			return
+		}
 		res, err := index.Search(target, index.SearchOptions{
-			RawFTSQuery: ftsOR,
-			Limit:       8,
-			Clustered:   false,
+			RawFTSQuery:       ftsOR,
+			ExcludeNamespaces: []string{vault.NSStash},
+			Limit:             10,
+			Clustered:         false,
 		})
 		if err != nil || len(res.Hits) == 0 {
 			return
@@ -259,7 +266,16 @@ func handleAgyPreInvocation(v *vault.Vault, in agyHookInput, projectOnly bool, s
 		}
 		added := 0
 		for _, h := range res.Hits {
-			// Verify at least minMatches distinct prompt tokens appear in hit's searchable fields to avoid noisy false positives
+			// Deduplicate identical historical content across vaults/copies
+			dedupKey := h.ContentSHA256
+			if dedupKey == "" {
+				dedupKey = strings.TrimSpace(h.Preview)
+			}
+			if dedupKey != "" {
+				if seenContent[dedupKey] {
+					continue
+				}
+			}
 			hay := tokenizer.Normalize(strings.Join([]string{h.SourcePath, h.Speakers, h.Tags, h.Summary, h.Preview}, " "))
 			matched := 0
 			for _, tk := range qToks {
@@ -267,14 +283,30 @@ func handleAgyPreInvocation(v *vault.Vault, in agyHookInput, projectOnly bool, s
 					matched++
 				}
 			}
-			if matched < minMatches {
+			// Require slightly stronger match for raw chat noise when prompt has >= 3 tokens
+			req := minMatches
+			if h.Namespace == vault.NSChat && len(qToks) >= 4 && req < 2 {
+				req = 2
+			}
+			if matched < req {
 				continue
+			}
+			if dedupKey != "" {
+				seenContent[dedupKey] = true
+			}
+			dateLabel := "undated"
+			if h.TS > 0 {
+				dateLabel = time.Unix(h.TS, 0).Format("2006-01-02")
 			}
 			snip := h.Summary
 			if snip == "" {
 				snip = h.Preview
 			}
-			lines = append(lines, fmt.Sprintf("- [%s:%s] (%s | %s) %s", scopeTag, h.RefID, h.SourceType, h.SessionID, snip))
+			nsLabel := h.Namespace
+			if nsLabel == "" {
+				nsLabel = h.SourceType
+			}
+			lines = append(lines, fmt.Sprintf("- [%s/%s:%s | %s] (%s) %s", scopeTag, nsLabel, h.RefID, dateLabel, h.SessionID, snip))
 			added++
 			if added >= 4 {
 				break
@@ -553,6 +585,32 @@ func shortConvID(id string) string {
 		return id
 	}
 	return id[:8]
+}
+
+// enrichShortPromptWithCWD appends the workspace folder name when a short prompt relies on
+// anaphoric references ("上次", "那个", "之前", "that", "previous") so auto-recall stays relevant.
+func enrichShortPromptWithCWD(prompt, cwd string) string {
+	if cwd == "" {
+		return prompt
+	}
+	needsCtx := len([]rune(prompt)) <= 14
+	if !needsCtx {
+		for _, cue := range []string{"上次", "那个", "之前那个", "刚才那个", "previous", "last time"} {
+			if strings.Contains(strings.ToLower(prompt), cue) {
+				needsCtx = true
+				break
+			}
+		}
+	}
+	if !needsCtx {
+		return prompt
+	}
+	base := filepath.Base(cwd)
+	lowerBase := strings.ToLower(base)
+	if base == "" || base == "." || base == "/" || lowerBase == "users" || lowerBase == "desktop" || lowerBase == "downloads" {
+		return prompt
+	}
+	return prompt + " " + base
 }
 
 // deterministicTranscriptRefID derives a stable ref_id from (client, convID, speaker, contentSHA)

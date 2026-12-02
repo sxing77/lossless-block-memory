@@ -113,8 +113,18 @@ type RebuildStats struct {
 	DurationMs  int64
 }
 
-// Rebuild reconstructs .cache/index.sqlite cleanly from all source-of-truth files in the vault.
+// Rebuild reconstructs .cache/index.sqlite cleanly under a cross-process vault lock.
 func Rebuild(v *vault.Vault) (RebuildStats, error) {
+	var stats RebuildStats
+	err := vault.WithLock(v.RootDir, 15*time.Second, func() error {
+		var rerr error
+		stats, rerr = rebuildUnlocked(v)
+		return rerr
+	})
+	return stats, err
+}
+
+func rebuildUnlocked(v *vault.Vault) (RebuildStats, error) {
 	start := time.Now()
 	cacheDir := filepath.Join(v.RootDir, ".cache")
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
@@ -480,12 +490,18 @@ func isVaultNewerThan(rootDir string, dbModTime time.Time) bool {
 }
 
 // AppendHotRecords incrementally inserts newly appended hot records into index.sqlite
-// in O(K) (~2-5ms) instead of rebuilding the whole vault, keeping hooks ultra-fast.
+// in O(K) (~2-5ms) under a cross-process vault lock.
 func AppendHotRecords(v *vault.Vault, hotRelFile string, startItemIdx int, recs []model.Record) error {
 	if len(recs) == 0 {
 		return nil
 	}
-	db, err := EnsureIndex(v)
+	return vault.WithLock(v.RootDir, 10*time.Second, func() error {
+		return appendHotRecordsUnlocked(v, hotRelFile, startItemIdx, recs)
+	})
+}
+
+func appendHotRecordsUnlocked(v *vault.Vault, hotRelFile string, startItemIdx int, recs []model.Record) error {
+	db, err := Open(v)
 	if err != nil {
 		return err
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/lossless-block-memory/lbm/internal/model"
+	"github.com/lossless-block-memory/lbm/internal/vault"
 )
 
 // IsDeletedFn reports whether a record should be excluded due to active tombstones.
@@ -31,11 +32,23 @@ type CompactResult struct {
 	TrashDir       string `json:"trash_dir,omitempty"`
 }
 
-// Compact physically rewrites packs (for targetNS or all namespaces), removing tombstoned
-// records and superseded duplicate ref_ids. Old packs are moved safely to .cache/trash/.
-func Compact(vaultDir string, cfg model.Config, targetNS string, isDeleted IsDeletedFn) (CompactResult, error) {
+// Compact physically rewrites packs (for targetNS or all namespaces) under a cross-process vault lock,
+// removing tombstoned records, superseded duplicate ref_ids, and (when dedupContent is true) identical
+// historical content duplicates (same namespace+session+speakers+content_sha256).
+// Old packs are moved safely to .cache/trash/.
+func Compact(vaultDir string, cfg model.Config, targetNS string, dedupContent bool, isDeleted IsDeletedFn) (CompactResult, error) {
+	var res CompactResult
+	err := vault.WithLock(vaultDir, 30*time.Second, func() error {
+		var cerr error
+		res, cerr = compactUnlocked(vaultDir, cfg, targetNS, dedupContent, isDeleted)
+		return cerr
+	})
+	return res, err
+}
+
+func compactUnlocked(vaultDir string, cfg model.Config, targetNS string, dedupContent bool, isDeleted IsDeletedFn) (CompactResult, error) {
 	// Seal any pending hot files first so everything is cleanly compacted
-	if _, err := Seal(vaultDir, cfg, true); err != nil {
+	if _, err := sealUnlocked(vaultDir, cfg, true); err != nil {
 		return CompactResult{}, err
 	}
 
@@ -102,20 +115,58 @@ func Compact(vaultDir string, cfg model.Config, targetNS string, isDeleted IsDel
 		}
 	}
 
-	// Group surviving records by namespace
+	// Group surviving records by namespace (optionally deduplicating identical content copies keeping latest)
 	byNS := make(map[string][]model.Record)
-	for _, id := range order {
-		rec, ok := latestByRef[id]
-		if !ok {
-			continue
+	if dedupContent {
+		// Walk in reverse so the latest ref_id for each (ns, session, speakers, content_sha256) survives
+		seenContent := make(map[string]bool)
+		keepID := make(map[string]bool)
+		for i := len(order) - 1; i >= 0; i-- {
+			id := order[i]
+			rec, ok := latestByRef[id]
+			if !ok {
+				continue
+			}
+			sha := rec.ContentSHA256
+			if sha == "" && rec.Content != "" {
+				sha = ComputeContentSHA256(rec.Content)
+			}
+			if sha != "" {
+				cKey := fmt.Sprintf("%s|%s|%s|%s", rec.Namespace, rec.SessionID, strings.Join(rec.Speakers, ","), sha)
+				if seenContent[cKey] {
+					continue
+				}
+				seenContent[cKey] = true
+			}
+			keepID[id] = true
 		}
-		res.KeptRecords++
-		ns := rec.Namespace
-		if ns == "" {
-			ns = inferRecordNS(rec.SourceType)
-			rec.Namespace = ns
+		for _, id := range order {
+			if !keepID[id] {
+				continue
+			}
+			rec := latestByRef[id]
+			res.KeptRecords++
+			ns := rec.Namespace
+			if ns == "" {
+				ns = inferRecordNS(rec.SourceType)
+				rec.Namespace = ns
+			}
+			byNS[ns] = append(byNS[ns], rec)
 		}
-		byNS[ns] = append(byNS[ns], rec)
+	} else {
+		for _, id := range order {
+			rec, ok := latestByRef[id]
+			if !ok {
+				continue
+			}
+			res.KeptRecords++
+			ns := rec.Namespace
+			if ns == "" {
+				ns = inferRecordNS(rec.SourceType)
+				rec.Namespace = ns
+			}
+			byNS[ns] = append(byNS[ns], rec)
+		}
 	}
 	res.DroppedRecords = res.ScannedRecords - res.KeptRecords
 

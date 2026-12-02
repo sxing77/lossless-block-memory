@@ -23,7 +23,7 @@ import (
 	"github.com/lossless-block-memory/lbm/internal/vault"
 )
 
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 // Run dispatches CLI arguments and returns a process exit code.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -88,6 +88,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdExport(rest, stdout)
 	case "grep":
 		err = cmdGrep(rest, stdout)
+	case "alias":
+		err = cmdAlias(rest, stdout)
+	case "digest":
+		err = cmdDigest(rest, stdout)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q (run `lbm help`)\n", cmd)
 		return 2
@@ -128,6 +132,8 @@ Commands:
   doctor         Full-storage integrity check: decompress every block and verify all SHA-256 checksums
   export         Export live lossless records as portable JSONL backup (--ns optional)
   grep           Direct full-pack regex scan bypassing FTS5 for exact verification
+  alias          Manage zero-dependency synonym groups in aliases.yaml (list|add|remove)
+  digest         Package undigested chat records by session for AI consolidation into notes/pins
   wrap           Transparent command wrapper (passthrough <= threshold, auto-stash > threshold)
   hook           Agent lifecycle hook handler (antigravity|codex|claude)
   install-hooks  Install native lifecycle hooks (antigravity|codex|claude|opencode|all)
@@ -660,7 +666,7 @@ func cmdPin(args []string, stdin io.Reader, stdout io.Writer) error {
 func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
 	var cf commonFlags
-	var note, jsonlPath, sourceType, nsFlag, sessionID, speakers, tags, summary, refID, sourcePath, locator, method, status, failReason string
+	var note, jsonlPath, sourceType, nsFlag, sessionID, speakers, tags, summary, refID, sourcePath, locator, method, status, failReason, supersedesRefs string
 	var desc, prompt, ocrText string
 	var ts int64
 	var seq int
@@ -694,6 +700,7 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	fs.IntVar(&chunkBytes, "chunk-bytes", 4096, "Max bytes per chunk when ingesting plain text files")
 	fs.BoolVar(&forceSeal, "seal", false, "Immediately seal hot records into .zstpack after ingest")
 	fs.BoolVar(&replaceDup, "replace", false, "Overwrite existing records when ref_id already exists with modified content/summary")
+	fs.StringVar(&supersedesRefs, "supersedes", "", "Comma-separated older ref_ids to logically retire (forget) upon ingest")
 	fs.BoolVar(&allowSecret, "allow-secret", false, "Allow secrets past secret guard")
 	fs.BoolVar(&redact, "redact", false, "Redact detected secrets")
 
@@ -1039,6 +1046,19 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 
 	if _, err := pack.AppendHot(v.RootDir, v.Config.DeviceID, toWrite); err != nil {
 		return err
+	}
+	if oldRefs := splitCSV(supersedesRefs); len(oldRefs) > 0 {
+		var tb []vault.TombstoneEvent
+		now := model.NowUnix()
+		for _, oldID := range oldRefs {
+			tb = append(tb, vault.TombstoneEvent{
+				TS:     now,
+				Op:     "forget",
+				RefID:  oldID,
+				Reason: "superseded by " + toWrite[0].RefID,
+			})
+		}
+		_ = vault.AppendTombstones(v, tb)
 	}
 	sealRes, err := pack.Seal(v.RootDir, v.Config, forceSeal)
 	if err != nil {

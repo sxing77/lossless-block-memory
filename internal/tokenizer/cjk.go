@@ -198,6 +198,11 @@ func BuildFTSQuery(query string) string {
 // and explicit trailing "*" prefix wildcards) into a safe SQLite FTS5 MATCH expression.
 // When exact is false, pure ASCII tokens of length >= 3 automatically expand to ("tok" OR "tok"*).
 func BuildFTSQueryWithOptions(query string, exact bool) string {
+	return BuildFTSQueryWithAliases(query, exact, nil)
+}
+
+// BuildFTSQueryWithAliases expands any query term matching a synonym group in aliases into an OR group.
+func BuildFTSQueryWithAliases(query string, exact bool, aliases map[string][]string) string {
 	trimmed := strings.TrimSpace(query)
 	if trimmed == "" {
 		return ""
@@ -213,26 +218,32 @@ func BuildFTSQueryWithOptions(query string, exact bool) string {
 		}
 		explicitPrefix := strings.HasSuffix(f, "*")
 		cleanField := strings.TrimRight(f, "*")
-		toks := tokenizeQueryTerm(cleanField)
-		if len(toks) == 0 {
-			continue
-		}
-		exprs := make([]string, len(toks))
-		for i, t := range toks {
-			isLast := i == len(toks)-1
-			if explicitPrefix && isLast && isPureASCIIAlnum(t) {
-				exprs[i] = quoteFTS(t) + "*"
-			} else if !exact && len(t) >= 3 && isPureASCIIAlnum(t) {
-				// Boost exact word hits while also matching prefix extensions (e.g. MPP -> mppt, BMS -> bmsstack)
-				exprs[i] = "(" + quoteFTS(t) + " OR " + quoteFTS(t) + "*)"
-			} else {
-				exprs[i] = quoteFTS(t)
+
+		// Expand synonyms if cleanField matches an alias group (case-insensitive)
+		var expandedTerms []string
+		if !exact && len(aliases) > 0 {
+			if group, ok := aliases[strings.ToLower(cleanField)]; ok && len(group) > 1 {
+				expandedTerms = group
 			}
 		}
-		if len(exprs) == 1 {
-			clauses = append(clauses, exprs[0])
+		if len(expandedTerms) == 0 {
+			expandedTerms = []string{cleanField}
+		}
+
+		var termClauses []string
+		for idx, term := range expandedTerms {
+			usePrefix := explicitPrefix && idx == 0
+			if c := buildSingleTermFTS(term, usePrefix, exact); c != "" {
+				termClauses = append(termClauses, c)
+			}
+		}
+		if len(termClauses) == 0 {
+			continue
+		}
+		if len(termClauses) == 1 {
+			clauses = append(clauses, termClauses[0])
 		} else {
-			clauses = append(clauses, "("+strings.Join(exprs, " AND ")+")")
+			clauses = append(clauses, "("+strings.Join(termClauses, " OR ")+")")
 		}
 	}
 	for len(clauses) > 0 && clauses[len(clauses)-1] == "OR" {
@@ -250,6 +261,29 @@ func BuildFTSQueryWithOptions(query string, exact bool) string {
 		finalParts = append(finalParts, c)
 	}
 	return strings.Join(finalParts, " ")
+}
+
+func buildSingleTermFTS(cleanField string, explicitPrefix, exact bool) string {
+	toks := tokenizeQueryTerm(cleanField)
+	if len(toks) == 0 {
+		return ""
+	}
+	exprs := make([]string, len(toks))
+	for i, t := range toks {
+		isLast := i == len(toks)-1
+		if explicitPrefix && isLast && isPureASCIIAlnum(t) {
+			exprs[i] = quoteFTS(t) + "*"
+		} else if !exact && len(t) >= 3 && isPureASCIIAlnum(t) {
+			// Boost exact word hits while also matching prefix extensions (e.g. MPP -> mppt, BMS -> bmsstack)
+			exprs[i] = "(" + quoteFTS(t) + " OR " + quoteFTS(t) + "*)"
+		} else {
+			exprs[i] = quoteFTS(t)
+		}
+	}
+	if len(exprs) == 1 {
+		return exprs[0]
+	}
+	return "(" + strings.Join(exprs, " AND ") + ")"
 }
 
 func tokenizeQueryTerm(term string) []string {
@@ -372,13 +406,47 @@ func ExtractDistinctTokens(prompt string) []string {
 
 // BuildAutoRecallQuery builds an OR-joined FTS5 query from natural language prompt tokens.
 func BuildAutoRecallQuery(prompt string) (string, []string) {
+	return BuildAutoRecallQueryWithAliases(prompt, nil)
+}
+
+// BuildAutoRecallQueryWithAliases expands any prompt substrings matching aliases.yaml synonym groups.
+func BuildAutoRecallQueryWithAliases(prompt string, aliases map[string][]string) (string, []string) {
 	toks := ExtractDistinctTokens(prompt)
+	seen := make(map[string]bool, len(toks))
+	for _, t := range toks {
+		seen[t] = true
+	}
+
+	// Expand alias terms found in prompt (supports multi-char CJK aliases like "老破小" -> "房产", "买房")
+	if len(aliases) > 0 {
+		normPrompt := Normalize(prompt)
+		for key, group := range aliases {
+			if key != "" && strings.Contains(normPrompt, key) {
+				for _, syn := range group {
+					for _, st := range ExtractDistinctTokens(syn) {
+						if !seen[st] {
+							seen[st] = true
+							toks = append(toks, st)
+						}
+					}
+				}
+			}
+		}
+	}
+
 	if len(toks) == 0 {
 		return "", nil
 	}
+	if len(toks) > 36 {
+		toks = toks[:36]
+	}
 	parts := make([]string, len(toks))
 	for i, t := range toks {
-		parts[i] = quoteFTS(t)
+		if len(t) >= 3 && isPureASCIIAlnum(t) {
+			parts[i] = "(" + quoteFTS(t) + " OR " + quoteFTS(t) + "*)"
+		} else {
+			parts[i] = quoteFTS(t)
+		}
 	}
 	return strings.Join(parts, " OR "), toks
 }

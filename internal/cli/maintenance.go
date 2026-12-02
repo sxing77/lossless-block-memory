@@ -263,8 +263,10 @@ func cmdCompact(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("compact", flag.ContinueOnError)
 	var cf commonFlags
 	var ns string
+	var dedupContent bool
 	bindCommonFlags(fs, &cf)
 	fs.StringVar(&ns, "ns", "", "Compact only one namespace drawer (chat|stash|notes|kb); empty compacts all")
+	fs.BoolVar(&dedupContent, "dedup-content", false, "Also deduplicate identical historical content (same ns+session+speakers+sha256, keeping latest ref_id)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
@@ -285,7 +287,7 @@ func cmdCompact(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	res, err := pack.Compact(v.RootDir, v.Config, ns, tombstones.IsDeleted)
+	res, err := pack.Compact(v.RootDir, v.Config, ns, dedupContent, tombstones.IsDeleted)
 	if err != nil {
 		return err
 	}
