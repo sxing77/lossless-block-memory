@@ -12,13 +12,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/lossless-block-memory/lbm/internal/guard"
-	"github.com/lossless-block-memory/lbm/internal/index"
 	"github.com/lossless-block-memory/lbm/internal/model"
 	"github.com/lossless-block-memory/lbm/internal/pack"
-	"github.com/lossless-block-memory/lbm/internal/tokenizer"
 	"github.com/lossless-block-memory/lbm/internal/vault"
 )
 
@@ -129,11 +126,11 @@ func cmdHookClaudeCodex(client, event string, rest []string, stdin io.Reader, st
 
 	switch strings.ToLower(event) {
 	case "sessionstart":
-		return handleCCSessionOrCompact(v, "SessionStart", projectOnly, stdout)
+		return handleCCSessionOrCompact(v, "SessionStart", in.SessionID, projectOnly, stdout)
 	case "precompact":
-		return handleCCSessionOrCompact(v, "PreCompact", projectOnly, stdout)
+		return handleCCSessionOrCompact(v, "PreCompact", in.SessionID, projectOnly, stdout)
 	case "userpromptsubmit":
-		return handleCCUserPrompt(v, in, projectOnly, stdout)
+		return handleCCUserPrompt(v, client, in, projectOnly, stdout)
 	case "pretooluse":
 		return handleCCPreToolUse(v, in, threshold, lbmBin, stdout)
 	case "stop":
@@ -146,7 +143,15 @@ func cmdHookClaudeCodex(client, event string, rest []string, stdin io.Reader, st
 	}
 }
 
-func handleCCSessionOrCompact(v *vault.Vault, eventName string, projectOnly bool, stdout io.Writer) error {
+func handleCCSessionOrCompact(v *vault.Vault, eventName, sessionID string, projectOnly bool, stdout io.Writer) error {
+	// On PreCompact, reset per-session injected_ref_ids so post-compaction turns can re-recall archived memories if needed.
+	if eventName == "PreCompact" && sessionID != "" {
+		st := loadHookState(v.RootDir)
+		if cs, ok := st.Conversations[sessionID]; ok && len(cs.InjectedRefIDs) > 0 {
+			cs.InjectedRefIDs = nil
+			saveHookState(v.RootDir, st)
+		}
+	}
 	var buf bytes.Buffer
 	briefArgs := []string{"--vault", v.RootDir}
 	if projectOnly {
@@ -171,107 +176,23 @@ func handleCCSessionOrCompact(v *vault.Vault, eventName string, projectOnly bool
 	})
 }
 
-func handleCCUserPrompt(v *vault.Vault, in claudeCodexHookInput, projectOnly bool, stdout io.Writer) error {
+func handleCCUserPrompt(v *vault.Vault, client string, in claudeCodexHookInput, projectOnly bool, stdout io.Writer) error {
 	prompt := strings.TrimSpace(in.Prompt)
 	if prompt == "" {
 		prompt = strings.TrimSpace(in.UserPrompt)
 	}
-	if len([]rune(prompt)) < 4 {
+	convID := in.SessionID
+	if convID == "" {
+		convID = client + "-default"
+	}
+	currentSessionID := ""
+	if in.SessionID != "" {
+		currentSessionID = client + "_" + shortConvID(in.SessionID)
+	}
+	hint, ok := runAutoRecall(v, convID, currentSessionID, prompt, in.CWD, projectOnly, false)
+	if !ok || hint == "" {
 		return writeJSON(stdout, map[string]any{})
 	}
-
-	effectivePrompt := enrichShortPromptWithCWD(prompt, in.CWD)
-
-	var lines []string
-	seenContent := make(map[string]bool)
-	searchAndFilter := func(target *vault.Vault, scopeTag string) {
-		aliases := vault.LoadAliasMap(target)
-		ftsOR, qToks := tokenizer.BuildAutoRecallQueryWithAliases(effectivePrompt, aliases)
-		if ftsOR == "" || len(qToks) == 0 {
-			return
-		}
-		res, err := index.Search(target, index.SearchOptions{
-			RawFTSQuery:       ftsOR,
-			ExcludeNamespaces: []string{vault.NSStash},
-			Limit:             10,
-			Clustered:         false,
-		})
-		if err != nil || len(res.Hits) == 0 {
-			return
-		}
-		minMatches := 2
-		if len(qToks) == 1 {
-			minMatches = 1
-		}
-		added := 0
-		for _, h := range res.Hits {
-			dedupKey := h.ContentSHA256
-			if dedupKey == "" {
-				dedupKey = strings.TrimSpace(h.Preview)
-			}
-			if dedupKey != "" && seenContent[dedupKey] {
-				continue
-			}
-			hay := tokenizer.Normalize(strings.Join([]string{h.SourcePath, h.Speakers, h.Tags, h.Summary, h.Preview}, " "))
-			matched := 0
-			for _, tk := range qToks {
-				if strings.Contains(hay, tk) {
-					matched++
-				}
-			}
-			if matched < minMatches {
-				continue
-			}
-			if dedupKey != "" {
-				seenContent[dedupKey] = true
-			}
-			dateLabel := "undated"
-			if h.TS > 0 {
-				dateLabel = time.Unix(h.TS, 0).Format("2006-01-02")
-			}
-			snip := h.Summary
-			if snip == "" {
-				snip = h.Preview
-			}
-			nsLabel := h.Namespace
-			if nsLabel == "" {
-				nsLabel = h.SourceType
-			}
-			lines = append(lines, fmt.Sprintf("- [%s/%s:%s | %s] (%s) %s", scopeTag, nsLabel, h.RefID, dateLabel, h.SessionID, snip))
-			added++
-			if added >= 4 {
-				break
-			}
-		}
-	}
-
-	seenVault := make(map[string]bool)
-	runSearch := func(target *vault.Vault, scopeTag string) {
-		if target == nil {
-			return
-		}
-		key := strings.ToLower(filepath.Clean(target.RootDir))
-		if seenVault[key] {
-			return
-		}
-		seenVault[key] = true
-		searchAndFilter(target, scopeTag)
-	}
-
-	runSearch(v, v.Scope)
-	if !projectOnly && (v.Scope == "global" || v.Config.InheritGlobal) {
-		for _, nv := range vault.OpenMountedVaults() {
-			runSearch(nv.Vault, nv.Alias)
-		}
-	}
-	if len(lines) == 0 {
-		return writeJSON(stdout, map[string]any{})
-	}
-
-	hint := "[LBM Auto-Recall] Matching archived memories found:\n" +
-		strings.Join(lines, "\n") +
-		"\nRun `lbm recall <ref_id> --around 3` (add `--scope global` for global items) if verbatim context is needed."
-
 	return writeJSON(stdout, map[string]any{
 		"hookSpecificOutput": map[string]any{
 			"hookEventName":     "UserPromptSubmit",
@@ -663,7 +584,14 @@ function shouldSkipWrap(cmd) {
   if (lower.includes("lbm.exe") || lower.startsWith("lbm ") || lower.includes("/lbm ") || lower.includes("\\lbm ") || lower.includes("| lbm ")) {
     return true;
   }
-  const trivial = ["pwd", "cd ", "clear", "cls", "exit", "echo ", "git status", "git branch"];
+  if (/[|;&]/.test(lower)) return false;
+  const trivial = [
+    "pwd", "cd ", "clear", "cls", "exit", "echo ", "whoami", "hostname", "date",
+    "which ", "where ", "go version", "node -v", "npm -v", "python --version", "python3 --version",
+    "git status", "git branch", "git remote", "git rev-parse", "git tag",
+    "git add ", "git checkout ", "git switch ",
+    "mkdir ", "touch ", "rm ", "mv ", "cp "
+  ];
   return trivial.some((p) => lower === p.trim() || lower.startsWith(p));
 }
 

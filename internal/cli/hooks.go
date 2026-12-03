@@ -47,9 +47,42 @@ type agyInjectStep struct {
 }
 
 type hookConvState struct {
-	LastUserInput    string `json:"last_user_input,omitempty"`
-	TranscriptOffset int64  `json:"transcript_offset,omitempty"`
-	TranscriptSeq    int    `json:"transcript_seq,omitempty"`
+	LastUserInput    string   `json:"last_user_input,omitempty"`
+	TranscriptOffset int64    `json:"transcript_offset,omitempty"`
+	TranscriptSeq    int      `json:"transcript_seq,omitempty"`
+	InjectedRefIDs   []string `json:"injected_ref_ids,omitempty"`
+}
+
+const (
+	maxTrackedInjectedRefs = 500
+	maxAutoRecallTotalHits = 3
+	maxAutoRecallSnipRunes = 160
+	currentSessionMuteSec  = 6 * 3600 // mute current session's own turns archived in the last 6h
+)
+
+func (cs *hookConvState) injectedSet() map[string]bool {
+	m := make(map[string]bool, len(cs.InjectedRefIDs))
+	for _, id := range cs.InjectedRefIDs {
+		m[id] = true
+	}
+	return m
+}
+
+func (cs *hookConvState) recordInjected(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	seen := cs.injectedSet()
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		cs.InjectedRefIDs = append(cs.InjectedRefIDs, id)
+	}
+	if len(cs.InjectedRefIDs) > maxTrackedInjectedRefs {
+		cs.InjectedRefIDs = cs.InjectedRefIDs[len(cs.InjectedRefIDs)-maxTrackedInjectedRefs:]
+	}
 }
 
 type hookStateStore struct {
@@ -216,11 +249,40 @@ func handleAgySessionStart(v *vault.Vault, projectOnly bool, stdout io.Writer) e
 // 2. PreInvocation: deduplicated <5ms auto-search on new lastUserInput, whispers compact ref_id clues if hit
 func handleAgyPreInvocation(v *vault.Vault, in agyHookInput, projectOnly bool, stdout io.Writer) error {
 	prompt := strings.TrimSpace(in.LastUserInput)
-	if len([]rune(prompt)) < 4 {
+	convID := in.ConversationID
+	if convID == "" {
+		convID = "default"
+	}
+	currentSessionID := ""
+	if in.ConversationID != "" {
+		currentSessionID = "agy_" + shortConvID(in.ConversationID)
+	}
+	hint, ok := runAutoRecall(v, convID, currentSessionID, prompt, in.CWD, projectOnly, true)
+	if !ok || hint == "" {
 		return writeJSON(stdout, map[string]any{})
 	}
+	return writeJSON(stdout, map[string]any{
+		"injectSteps": []agyInjectStep{
+			{
+				SystemMessage: &struct {
+					SystemMessage string `json:"systemMessage"`
+				}{
+					SystemMessage: hint,
+				},
+			},
+		},
+	})
+}
 
-	convID := in.ConversationID
+// runAutoRecall is the shared auto-recall engine for Antigravity PreInvocation and Claude/Codex UserPromptSubmit.
+// It skips trivial confirmations, excludes recent turns from the current session (preventing echo-chamber
+// self-recall), deduplicates already-injected ref_ids within the same session, and enforces a strict global cap
+// across all mounted vaults so long sessions never accumulate context bloat.
+func runAutoRecall(v *vault.Vault, convID, currentSessionID, prompt, cwd string, projectOnly, dedupSamePrompt bool) (string, bool) {
+	prompt = strings.TrimSpace(prompt)
+	if isTrivialAckPrompt(prompt) {
+		return "", false
+	}
 	if convID == "" {
 		convID = "default"
 	}
@@ -231,31 +293,36 @@ func handleAgyPreInvocation(v *vault.Vault, in agyHookInput, projectOnly bool, s
 		cs = &hookConvState{}
 		st.Conversations[convID] = cs
 	}
-	// Deduplicate across multi-tool loops within the same user turn!
-	if cs.LastUserInput == prompt {
-		return writeJSON(stdout, map[string]any{})
+	if dedupSamePrompt && cs.LastUserInput == prompt {
+		return "", false
 	}
 	cs.LastUserInput = prompt
-	saveHookState(v.RootDir, st)
 
-	// Enrich short/pronoun follow-ups ("上次那个方案", "之前那个") with current workspace folder name
-	effectivePrompt := enrichShortPromptWithCWD(prompt, in.CWD)
+	// Enrich prompts containing explicit anaphoric memory cues ("上次", "之前", "那个", etc.) with workspace name.
+	effectivePrompt := enrichShortPromptWithCWD(prompt, cwd)
 
-	// Search project vault (and all mounted vaults if inherited), excluding noisy `stash` logs,
-	// expanding aliases.yaml synonyms, deduplicating identical content, and stamping [YYYY-MM-DD] dates!
-	var lines []string
+	alreadyInjected := cs.injectedSet()
 	seenContent := make(map[string]bool)
+	var lines []string
+	var newlyInjected []string
+	excludeAfterTS := time.Now().Unix() - currentSessionMuteSec
+
 	searchAndFilter := func(target *vault.Vault, scopeTag string) {
+		if len(lines) >= maxAutoRecallTotalHits {
+			return
+		}
 		aliases := vault.LoadAliasMap(target)
 		ftsOR, qToks := tokenizer.BuildAutoRecallQueryWithAliases(effectivePrompt, aliases)
 		if ftsOR == "" || len(qToks) == 0 {
 			return
 		}
 		res, err := index.Search(target, index.SearchOptions{
-			RawFTSQuery:       ftsOR,
-			ExcludeNamespaces: []string{vault.NSStash},
-			Limit:             10,
-			Clustered:         false,
+			RawFTSQuery:           ftsOR,
+			ExcludeNamespaces:     []string{vault.NSStash},
+			ExcludeSessionID:      currentSessionID,
+			ExcludeSessionAfterTS: excludeAfterTS,
+			Limit:                 12,
+			Clustered:             false,
 		})
 		if err != nil || len(res.Hits) == 0 {
 			return
@@ -264,17 +331,21 @@ func handleAgyPreInvocation(v *vault.Vault, in agyHookInput, projectOnly bool, s
 		if len(qToks) == 1 {
 			minMatches = 1
 		}
-		added := 0
 		for _, h := range res.Hits {
+			if len(lines) >= maxAutoRecallTotalHits {
+				break
+			}
+			// Never re-inject a ref_id that was already surfaced earlier in this session!
+			if alreadyInjected[h.RefID] {
+				continue
+			}
 			// Deduplicate identical historical content across vaults/copies
 			dedupKey := h.ContentSHA256
 			if dedupKey == "" {
 				dedupKey = strings.TrimSpace(h.Preview)
 			}
-			if dedupKey != "" {
-				if seenContent[dedupKey] {
-					continue
-				}
+			if dedupKey != "" && seenContent[dedupKey] {
+				continue
 			}
 			hay := tokenizer.Normalize(strings.Join([]string{h.SourcePath, h.Speakers, h.Tags, h.Summary, h.Preview}, " "))
 			matched := 0
@@ -283,7 +354,6 @@ func handleAgyPreInvocation(v *vault.Vault, in agyHookInput, projectOnly bool, s
 					matched++
 				}
 			}
-			// Require slightly stronger match for raw chat noise when prompt has >= 3 tokens
 			req := minMatches
 			if h.Namespace == vault.NSChat && len(qToks) >= 4 && req < 2 {
 				req = 2
@@ -294,29 +364,29 @@ func handleAgyPreInvocation(v *vault.Vault, in agyHookInput, projectOnly bool, s
 			if dedupKey != "" {
 				seenContent[dedupKey] = true
 			}
+			alreadyInjected[h.RefID] = true
+			newlyInjected = append(newlyInjected, h.RefID)
+
 			dateLabel := "undated"
 			if h.TS > 0 {
 				dateLabel = time.Unix(h.TS, 0).Format("2006-01-02")
 			}
-			snip := h.Summary
+			snip := strings.TrimSpace(h.Summary)
 			if snip == "" {
-				snip = h.Preview
+				snip = strings.TrimSpace(h.Preview)
 			}
+			snip = truncateRunes(snip, maxAutoRecallSnipRunes)
 			nsLabel := h.Namespace
 			if nsLabel == "" {
 				nsLabel = h.SourceType
 			}
 			lines = append(lines, fmt.Sprintf("- [%s/%s:%s | %s] (%s) %s", scopeTag, nsLabel, h.RefID, dateLabel, h.SessionID, snip))
-			added++
-			if added >= 4 {
-				break
-			}
 		}
 	}
 
 	seenVault := make(map[string]bool)
 	runSearch := func(target *vault.Vault, scopeTag string) {
-		if target == nil {
+		if target == nil || len(lines) >= maxAutoRecallTotalHits {
 			return
 		}
 		key := strings.ToLower(filepath.Clean(target.RootDir))
@@ -334,25 +404,75 @@ func handleAgyPreInvocation(v *vault.Vault, in agyHookInput, projectOnly bool, s
 		}
 	}
 
+	cs.recordInjected(newlyInjected)
+	saveHookState(v.RootDir, st)
+
 	if len(lines) == 0 {
-		return writeJSON(stdout, map[string]any{})
+		return "", false
 	}
 
-	hint := "[LBM Auto-Recall] Matching archived memories found for the user's message:\n" +
+	hint := "[LBM Auto-Recall] Matching archived memories found:\n" +
 		strings.Join(lines, "\n") +
 		"\nIf relevant, run `lbm recall <ref_id> --around 3` (add `--scope global` for global items) to fetch verbatim context."
+	return hint, true
+}
 
-	return writeJSON(stdout, map[string]any{
-		"injectSteps": []agyInjectStep{
-			{
-				SystemMessage: &struct {
-					SystemMessage string `json:"systemMessage"`
-				}{
-					SystemMessage: hint,
-				},
-			},
-		},
-	})
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "..."
+}
+
+// isTrivialAckPrompt returns true for very short confirmations / filler turns ("好的", "好，修复吧",
+// "可以，继续吧", "ok, go ahead", "lgtm") that should never trigger memory search or context injection.
+func isTrivialAckPrompt(prompt string) bool {
+	if len([]rune(prompt)) < 4 {
+		return true
+	}
+	// Strip whitespace and common punctuation
+	var b strings.Builder
+	for _, r := range strings.ToLower(prompt) {
+		if strings.ContainsRune(" \t\r\n,.;:!?~`'\"()[]{}<>，。！？、；：“”‘’（）【】《》…—-", r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := b.String()
+	nRunes := len([]rune(cleaned))
+	if nRunes < 3 {
+		return true
+	}
+	if nRunes > 12 {
+		return false
+	}
+	// Longest-first greedy removal of pure acknowledgement / filler tokens
+	ackPhrases := []string{
+		"soundsgood", "thankyou", "noissue", "goahead", "continue", "proceed", "please", "thanks",
+		"gotit", "fixit", "doit", "okay", "sure", "lgtm", "yeah", "fine", "good", "nice", "done", "push",
+		"没问题", "可以的", "了解了", "知道了", "不用了", "没事了", "就这样", "先这样", "推上去", "推送吧", "提交吧",
+		"修复吧", "开始吧", "继续吧", "好的", "好吧", "行吧", "可以", "继续", "开始", "修复", "修吧", "做吧", "来吧", "去吧",
+		"嗯嗯", "是的", "对的", "没错", "收到", "明白", "谢谢", "感谢", "没事", "算了",
+		"yes", "yep", "ok", "thx", "pls", "go",
+		"好", "行", "嗯", "对", "吧", "呀", "啊", "呢", "了", "的", "那", "就",
+	}
+	rem := cleaned
+	for len(rem) > 0 {
+		matched := false
+		for _, p := range ackPhrases {
+			if strings.HasPrefix(rem, p) {
+				rem = rem[len(p):]
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 // 3. PreToolUse: safely wraps run_command with `lbm wrap --b64 ...` so outputs > threshold auto-stash
@@ -416,7 +536,18 @@ func shouldSkipWrap(cmdLine string) bool {
 	if strings.Contains(lower, "lbm.exe") || strings.HasPrefix(lower, "lbm ") || strings.Contains(lower, "/lbm ") || strings.Contains(lower, `\lbm `) || strings.Contains(lower, "| lbm ") {
 		return true
 	}
-	trivial := []string{"pwd", "cd ", "clear", "cls", "exit", "echo ", "git status", "git branch", "go version"}
+	// Never skip chained/piped commands because later stages may produce >4KB output
+	if strings.ContainsAny(lower, "|;&") {
+		return false
+	}
+	trivial := []string{
+		"pwd", "cd ", "clear", "cls", "exit", "echo ", "whoami", "hostname", "date",
+		"which ", "where ", "go version", "node -v", "npm -v", "python --version", "python3 --version",
+		"git status", "git branch", "git remote", "git rev-parse", "git tag",
+		"git add ", "git checkout ", "git switch ",
+		"mkdir ", "touch ", "rm ", "mv ", "cp ",
+		"new-item ", "copy-item ", "move-item ", "remove-item ", "test-path ", "get-location", "set-location ",
+	}
 	for _, p := range trivial {
 		if lower == strings.TrimSpace(p) || strings.HasPrefix(lower, p) {
 			return true
@@ -587,19 +718,18 @@ func shortConvID(id string) string {
 	return id[:8]
 }
 
-// enrichShortPromptWithCWD appends the workspace folder name when a short prompt relies on
-// anaphoric references ("上次", "那个", "之前", "that", "previous") so auto-recall stays relevant.
+// enrichShortPromptWithCWD appends the workspace folder name ONLY when a prompt explicitly relies on
+// anaphoric/memory cues ("上次", "之前", "那个", "previous", "last time") so trivial short replies don't trigger noise.
 func enrichShortPromptWithCWD(prompt, cwd string) string {
 	if cwd == "" {
 		return prompt
 	}
-	needsCtx := len([]rune(prompt)) <= 14
-	if !needsCtx {
-		for _, cue := range []string{"上次", "那个", "之前那个", "刚才那个", "previous", "last time"} {
-			if strings.Contains(strings.ToLower(prompt), cue) {
-				needsCtx = true
-				break
-			}
+	needsCtx := false
+	lower := strings.ToLower(prompt)
+	for _, cue := range []string{"上次", "之前", "那个", "刚才", "以前", "回忆", "记得", "previous", "last time", "earlier"} {
+		if strings.Contains(lower, cue) {
+			needsCtx = true
+			break
 		}
 	}
 	if !needsCtx {

@@ -524,6 +524,12 @@ INSERT OR REPLACE INTO chunks (
 	}
 	defer stmtChunk.Close()
 
+	stmtExists, err := tx.Prepare(`SELECT 1 FROM chunks WHERE ref_id = ? LIMIT 1`)
+	if err != nil {
+		return err
+	}
+	defer stmtExists.Close()
+
 	stmtDelFTS, err := tx.Prepare(`DELETE FROM chunks_fts WHERE ref_id = ?`)
 	if err != nil {
 		return err
@@ -548,6 +554,8 @@ INSERT OR REPLACE INTO chunks (
 		if status == "" {
 			status = "ok"
 		}
+		var exists int
+		alreadyExists := stmtExists.QueryRow(refID).Scan(&exists) == nil
 		if _, err := stmtChunk.Exec(
 			refID, kind, namespace, packFile, blockIdx, itemIdx, ts, sourceType, sourcePath,
 			locator, method, conf, status, failReason, sessionID, seq,
@@ -555,7 +563,10 @@ INSERT OR REPLACE INTO chunks (
 		); err != nil {
 			return err
 		}
-		_, _ = stmtDelFTS.Exec(refID)
+		if alreadyExists {
+			// Only scan UNINDEXED chunks_fts when replacing an existing ref_id; brand-new appends stay O(1)!
+			_, _ = stmtDelFTS.Exec(refID)
+		}
 		toks := tokenizer.TokenizeForIndex(indexText)
 		if _, err := stmtFTS.Exec(refID, toks); err != nil {
 			return err

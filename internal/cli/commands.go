@@ -23,7 +23,7 @@ import (
 	"github.com/lossless-block-memory/lbm/internal/vault"
 )
 
-const Version = "0.3.0"
+const Version = "0.3.1"
 
 // Run dispatches CLI arguments and returns a process exit code.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

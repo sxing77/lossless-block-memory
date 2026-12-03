@@ -21,9 +21,11 @@ type SearchOptions struct {
 	Types             []string // source_type filter (e.g. chat, book, table, asset, ledger, decision, pin)
 	Speakers          []string // speakers filter (matches if any or all; we match ANY speaker listed if comma-separated, or exact substring)
 	Tags              []string // tag filter
-	Status            string   // ok | unreadable | "" (all)
-	Session           string   // session_id prefix/exact filter
-	SinceTS           int64
+	Status                string   // ok | unreadable | "" (all)
+	Session               string   // session_id prefix/exact filter
+	ExcludeSessionID      string   // optional exact session_id to exclude (avoids self-recall echo chamber)
+	ExcludeSessionAfterTS int64    // if > 0, only exclude ExcludeSessionID records with ts >= this timestamp
+	SinceTS               int64
 	UntilTS           int64
 	Limit             int
 	Clustered         bool
@@ -130,6 +132,16 @@ func Search(v *vault.Vault, opts SearchOptions) (SearchResult, error) {
 	if opts.Session != "" {
 		where = append(where, "c.session_id LIKE ?")
 		args = append(args, opts.Session+"%")
+	}
+
+	if opts.ExcludeSessionID != "" {
+		if opts.ExcludeSessionAfterTS > 0 {
+			where = append(where, "NOT (c.session_id = ? AND c.ts >= ?)")
+			args = append(args, opts.ExcludeSessionID, opts.ExcludeSessionAfterTS)
+		} else {
+			where = append(where, "c.session_id != ?")
+			args = append(args, opts.ExcludeSessionID)
+		}
 	}
 
 	if opts.SinceTS > 0 {
