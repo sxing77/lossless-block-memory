@@ -262,11 +262,12 @@ func cmdMove(args []string, stdout io.Writer) error {
 func cmdCompact(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("compact", flag.ContinueOnError)
 	var cf commonFlags
-	var ns string
+	var ns, pruneStashSpec string
 	var dedupContent bool
 	bindCommonFlags(fs, &cf)
 	fs.StringVar(&ns, "ns", "", "Compact only one namespace drawer (chat|stash|notes|kb); empty compacts all")
 	fs.BoolVar(&dedupContent, "dedup-content", false, "Also deduplicate identical historical content (same ns+session+speakers+sha256, keeping latest ref_id)")
+	fs.StringVar(&pruneStashSpec, "prune-stash", "", "Prune untouched (0-recall) stash records older than duration/date (e.g. 30d, 7d); recalled stashes are preserved")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
@@ -276,6 +277,14 @@ func cmdCompact(args []string, stdout io.Writer) error {
 			return err
 		}
 		ns = cleanNS
+	}
+	var pruneCutoff int64
+	if pruneStashSpec != "" {
+		var err error
+		pruneCutoff, err = parseSinceSpec(pruneStashSpec)
+		if err != nil {
+			return fmt.Errorf("invalid --prune-stash %q: %w", pruneStashSpec, err)
+		}
 	}
 
 	v, err := resolveFromCommon(cf)
@@ -287,7 +296,23 @@ func cmdCompact(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	res, err := pack.Compact(v.RootDir, v.Config, ns, dedupContent, tombstones.IsDeleted)
+	isDeleted := tombstones.IsDeleted
+	if pruneCutoff > 0 {
+		recallCounts := index.LoadRecallCounts(v)
+		baseDeleted := isDeleted
+		isDeleted = func(refID, recNS string, ts int64) bool {
+			if baseDeleted(refID, recNS, ts) {
+				return true
+			}
+			// Utility-aware eviction (MFlashKV analogue): only evict old stash entries that were NEVER recalled.
+			if recNS == vault.NSStash && ts > 0 && ts < pruneCutoff && recallCounts[refID] == 0 {
+				return true
+			}
+			return false
+		}
+	}
+
+	res, err := pack.Compact(v.RootDir, v.Config, ns, dedupContent, isDeleted)
 	if err != nil {
 		return err
 	}

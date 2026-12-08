@@ -3,6 +3,7 @@ package index
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -51,6 +52,7 @@ type SearchHit struct {
 	Summary       string  `json:"summary,omitempty"`
 	Preview       string  `json:"preview,omitempty"`
 	ContentSHA256 string  `json:"content_sha256,omitempty"`
+	RecallCount   int     `json:"recall_count,omitempty"`
 	Score         float64 `json:"score,omitempty"`
 }
 
@@ -209,9 +211,11 @@ func Search(v *vault.Vault, opts SearchOptions) (SearchResult, error) {
 SELECT c.ref_id, c.kind, c.namespace, c.ts, c.source_type, c.source_path, c.locator,
        c.extract_method, c.extract_conf, c.status, c.fail_reason,
        c.session_id, c.seq, c.speakers, c.tags, c.summary, c.preview, c.content_sha256,
+       COALESCE(a.recall_count, 0) AS recall_count,
        bm25(chunks_fts) AS score
 FROM chunks_fts
 JOIN chunks c ON c.ref_id = chunks_fts.ref_id
+LEFT JOIN access_stats a ON a.ref_id = c.ref_id
 %s
 ORDER BY score ASC, c.ts DESC
 LIMIT ?`, whereClause)
@@ -220,8 +224,10 @@ LIMIT ?`, whereClause)
 SELECT c.ref_id, c.kind, c.namespace, c.ts, c.source_type, c.source_path, c.locator,
        c.extract_method, c.extract_conf, c.status, c.fail_reason,
        c.session_id, c.seq, c.speakers, c.tags, c.summary, c.preview, c.content_sha256,
+       COALESCE(a.recall_count, 0) AS recall_count,
        0.0 AS score
 FROM chunks c
+LEFT JOIN access_stats a ON a.ref_id = c.ref_id
 %s
 ORDER BY c.ts DESC, c.ref_id ASC
 LIMIT ?`, whereClause)
@@ -296,7 +302,17 @@ func applyAuthorityAndRecencyBoost(hits []SearchHit, nowTS int64) {
 				recency = 0.96 + 0.08/(1.0+ageDays/180.0)
 			}
 		}
-		hits[i].Score = -(base * weight * recency)
+		// Utility boost from real recall history (MFlashKV attention-utility analogue):
+		// bounded [1.0, 1.24] so frequently recalled golden memories gently float up.
+		utility := 1.0
+		if hits[i].RecallCount > 0 {
+			u := math.Log2(1.0 + float64(hits[i].RecallCount))
+			if u > 3.0 {
+				u = 3.0
+			}
+			utility = 1.0 + 0.08*u
+		}
+		hits[i].Score = -(base * weight * recency * utility)
 	}
 }
 
@@ -336,7 +352,7 @@ func scanHits(rows *sql.Rows) ([]SearchHit, error) {
 			&h.RefID, &h.Kind, &h.Namespace, &h.TS, &h.SourceType, &h.SourcePath, &h.Locator,
 			&h.ExtractMethod, &h.ExtractConf, &h.Status, &h.FailReason,
 			&h.SessionID, &h.Seq, &h.Speakers, &h.Tags, &h.Summary, &h.Preview, &h.ContentSHA256,
-			&h.Score,
+			&h.RecallCount, &h.Score,
 		); err != nil {
 			return nil, err
 		}

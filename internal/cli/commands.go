@@ -23,7 +23,7 @@ import (
 	"github.com/lossless-block-memory/lbm/internal/vault"
 )
 
-const Version = "0.3.1"
+const Version = "0.4.0"
 
 // Run dispatches CLI arguments and returns a process exit code.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -92,6 +92,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdAlias(rest, stdout)
 	case "digest":
 		err = cmdDigest(rest, stdout)
+	case "_bg-seal":
+		err = cmdBgSeal(rest, stdout)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q (run `lbm help`)\n", cmd)
 		return 2
@@ -306,9 +308,10 @@ type briefOutput struct {
 	PinTokensEst   int                 `json:"pin_tokens_est"`
 	PinBudget      int                 `json:"pin_budget"`
 	BudgetExceeded bool                `json:"budget_exceeded"`
-	TaskStats      *taskStatsBrief     `json:"task_stats,omitempty"`
-	Decisions      []model.LedgerEvent `json:"decisions,omitempty"`
-	ProjectMap     index.MemoryMapInfo `json:"project_map"`
+	TaskStats      *taskStatsBrief      `json:"task_stats,omitempty"`
+	Decisions      []model.LedgerEvent  `json:"decisions,omitempty"`
+	NotesTOC       []index.NoteTOCEntry `json:"notes_toc,omitempty"`
+	ProjectMap     index.MemoryMapInfo  `json:"project_map"`
 	GlobalMap      *index.MemoryMapInfo `json:"global_map,omitempty"`
 }
 
@@ -426,6 +429,23 @@ func cmdBrief(args []string, stdout io.Writer) error {
 		}
 	}
 
+	// Resident ultra-thin Notes TOC (MFlashKV thin-index analogue: ~200 tokens so agents know
+	// curated notes exist and can `lbm recall <ref_id>` directly without blind guessing).
+	seenTOC := make(map[string]bool)
+	appendTOC := func(entries []index.NoteTOCEntry) {
+		for _, e := range entries {
+			if seenTOC[e.RefID] || len(out.NotesTOC) >= 10 {
+				continue
+			}
+			seenTOC[e.RefID] = true
+			out.NotesTOC = append(out.NotesTOC, e)
+		}
+	}
+	appendTOC(index.ListNotesTOC(v, v.Scope, 10))
+	if globalVault != nil && len(out.NotesTOC) < 10 {
+		appendTOC(index.ListNotesTOC(globalVault, "global", 10-len(out.NotesTOC)))
+	}
+
 	if cf.asJSON {
 		return writeJSON(stdout, out)
 	}
@@ -478,6 +498,21 @@ func cmdBrief(args []string, stdout io.Writer) error {
 		}
 		for _, d := range out.Decisions[start:] {
 			fmt.Fprintf(stdout, "- [%s] (%s) %s\n", d.ID, d.Agent, d.Summary)
+		}
+	}
+
+	if len(out.NotesTOC) > 0 {
+		fmt.Fprintln(stdout, "\n## Active Notes TOC (direct `lbm recall <ref_id>`)")
+		for _, e := range out.NotesTOC {
+			d := "undated"
+			if e.TS > 0 {
+				d = time.Unix(e.TS, 0).Format("2006-01-02")
+			}
+			badge := ""
+			if e.RecallCount >= 2 {
+				badge = fmt.Sprintf(" [★%dx]", e.RecallCount)
+			}
+			fmt.Fprintf(stdout, "- [%s:%s | %s] %s%s\n", e.Vault, e.RefID, d, e.Title, badge)
 		}
 	}
 
@@ -1448,16 +1483,21 @@ func printHitLine(w io.Writer, h index.SearchHit) {
 func cmdRecall(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("recall", flag.ContinueOnError)
 	var cf commonFlags
-	var around int
+	var around, contextLines, maxChars int
+	var linesSpec, matchExpr string
 	var noLookup bool
 	bindCommonFlags(fs, &cf)
 	fs.IntVar(&around, "around", 0, "Include +-N neighboring items from the same session")
 	fs.BoolVar(&noLookup, "no-lookup", false, "Skip auto-attaching matched lookup glossary entries")
+	fs.StringVar(&linesSpec, "lines", "", "Slice recalled content to 1-indexed line range (e.g. 10-30, 50-, -20)")
+	fs.StringVar(&matchExpr, "match", "", "Filter recalled content to lines matching substring (case-insensitive)")
+	fs.IntVar(&contextLines, "context", 3, "Context lines before/after each --match hit (default: 3)")
+	fs.IntVar(&maxChars, "max-chars", 0, "Optional maximum characters per recalled item")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
-		return fmt.Errorf("usage: lbm recall <ref_id...> [--around N]")
+		return fmt.Errorf("usage: lbm recall <ref_id...> [--around N] [--lines 10-30] [--match <kw> --context 3] [--max-chars N]")
 	}
 	var res index.RecallResult
 	if cf.vaultPath != "" {
@@ -1469,6 +1509,7 @@ func cmdRecall(args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
+		index.RecordRecallHits(v, fs.Args())
 	} else {
 		// Federated recall: automatically locate which mounted vault holds the ref_ids
 		vaults := resolveReadVaults(cf.scope)
@@ -1481,6 +1522,7 @@ func cmdRecall(args []string, stdout io.Writer) error {
 			if err != nil {
 				return err
 			}
+			index.RecordRecallHits(v, fs.Args())
 		} else {
 			var lastErr error
 			foundAny := false
@@ -1489,6 +1531,7 @@ func cmdRecall(args []string, stdout io.Writer) error {
 				for _, nv := range vaults {
 					sub, err := index.Recall(nv.Vault, []string{id}, around, !noLookup)
 					if err == nil {
+						index.RecordRecallHits(nv.Vault, []string{id})
 						res.Segments = append(res.Segments, sub.Segments...)
 						res.MatchedLookups = append(res.MatchedLookups, sub.MatchedLookups...)
 						matched = true
@@ -1506,6 +1549,25 @@ func cmdRecall(args []string, stdout io.Writer) error {
 			}
 		}
 	}
+
+	// Apply optional Token-Zero-Amplification slicing (--lines / --match / --max-chars)
+	sliceNotes := make(map[string]string)
+	if linesSpec != "" || matchExpr != "" || maxChars > 0 {
+		for si := range res.Segments {
+			for ii := range res.Segments[si].Items {
+				it := &res.Segments[si].Items[ii]
+				sliced, note, err := sliceRecalledContent(it.Content, linesSpec, matchExpr, contextLines, maxChars)
+				if err != nil {
+					return err
+				}
+				it.Content = sliced
+				if note != "" {
+					sliceNotes[it.RefID] = note
+				}
+			}
+		}
+	}
+
 	if cf.asJSON {
 		return writeJSON(stdout, res)
 	}
@@ -1539,6 +1601,9 @@ func cmdRecall(args []string, stdout io.Writer) error {
 				} else {
 					prov += " | " + it.ExtractMethod
 				}
+			}
+			if sn := sliceNotes[it.RefID]; sn != "" {
+				prov += " | " + sn
 			}
 			speakerPrefix := ""
 			if len(it.Speakers) > 0 {

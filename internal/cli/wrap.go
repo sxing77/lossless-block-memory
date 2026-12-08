@@ -146,22 +146,16 @@ func cmdWrap(args []string, stdout, stderr io.Writer) (int, error) {
 		Content:       safeText,
 	}
 
-	hotPath := pack.HotFilePathNS(v.RootDir, "stash", v.Config.DeviceID)
-	startIdx := pack.CountHotLines(hotPath)
-	if _, err := pack.AppendHot(v.RootDir, v.Config.DeviceID, []model.Record{rec}); err == nil {
+	if hotPath, startIdx, err := pack.AppendHotWithOffset(v.RootDir, v.Config.DeviceID, []model.Record{rec}); err == nil {
 		hotRel := filepath.ToSlash(filepath.Join("hot", filepath.Base(hotPath)))
-		sealRes, _ := pack.Seal(v.RootDir, v.Config, false)
-		if len(sealRes.CreatedPacks) > 0 {
-			_, _ = index.Rebuild(v)
-		} else {
-			_ = index.AppendHotRecords(v, hotRel, startIdx, []model.Record{rec})
-		}
+		_ = index.AppendHotRecords(v, hotRel, startIdx, []model.Record{rec})
+		triggerAsyncSeal(v)
 	}
 
 	// Print compact head/tail summary instead of flooding context window
 	fmt.Fprintf(stdout, "[LBM AUTO-STASHED] ref_id=%s (%d lines, %.1f KB -> offloaded losslessly; exit=%d)\n",
 		refID, len(lines), float64(totalLen)/1024.0, exitCode)
-	fmt.Fprintf(stdout, "To inspect full output: `lbm recall %s` or `lbm search \"<keyword>\" --type stash`\n", refID)
+	fmt.Fprintf(stdout, "To inspect: `lbm recall %s --match \"<keyword>\"` or `--lines 1-60` (full: `lbm recall %s`)\n", refID, refID)
 	fmt.Fprintln(stdout, "--- preview ---")
 	if len(lines) <= headLines+tailLines {
 		fmt.Fprintln(stdout, rawOut)

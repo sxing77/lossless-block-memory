@@ -140,68 +140,80 @@ func CountHotLines(path string) int {
 	return n
 }
 
-// AppendHot appends records to namespace- and device-sharded hot JSONL file(s).
-// If all records share a namespace, writes to hot/<ns>--<device>.jsonl; otherwise groups by namespace cleanly.
+// AppendHot appends records to namespace- and device-sharded hot JSONL file(s) under a cross-process vault lock
+// so concurrent background sealing (`_bg-seal`) can never race with or drop freshly appended hot lines.
 func AppendHot(vaultDir, deviceID string, records []model.Record) (string, error) {
+	lastPath, _, err := AppendHotWithOffset(vaultDir, deviceID, records)
+	return lastPath, err
+}
+
+// AppendHotWithOffset atomically counts existing lines and appends records under vault.WithLock,
+// returning the written hot file path and the exact 0-based starting line index for incremental indexing.
+func AppendHotWithOffset(vaultDir, deviceID string, records []model.Record) (string, int, error) {
 	if len(records) == 0 {
-		return "", nil
+		return "", 0, nil
 	}
-	hotDir := filepath.Join(vaultDir, "hot")
-	if err := os.MkdirAll(hotDir, 0o755); err != nil {
-		return "", err
-	}
-
-	byNS := make(map[string][]model.Record)
-	var nsOrder []string
-	for _, rec := range records {
-		ns := rec.Namespace
-		if ns == "" {
-			ns = inferRecordNS(rec.SourceType)
-			rec.Namespace = ns
-		}
-		if _, ok := byNS[ns]; !ok {
-			nsOrder = append(nsOrder, ns)
-		}
-		byNS[ns] = append(byNS[ns], rec)
-	}
-
 	var lastPath string
-	for _, ns := range nsOrder {
-		path := HotFilePathNS(vaultDir, ns, deviceID)
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err != nil {
-			return "", err
+	var startIdx int
+	err := vault.WithLock(vaultDir, 15*time.Second, func() error {
+		hotDir := filepath.Join(vaultDir, "hot")
+		if err := os.MkdirAll(hotDir, 0o755); err != nil {
+			return err
 		}
-		w := bufio.NewWriter(f)
-		for _, rec := range byNS[ns] {
-			if rec.ContentSHA256 == "" && rec.Content != "" {
-				rec.ContentSHA256 = ComputeContentSHA256(rec.Content)
+
+		byNS := make(map[string][]model.Record)
+		var nsOrder []string
+		for _, rec := range records {
+			ns := rec.Namespace
+			if ns == "" {
+				ns = inferRecordNS(rec.SourceType)
+				rec.Namespace = ns
 			}
-			if rec.Status == "" {
-				rec.Status = "ok"
+			if _, ok := byNS[ns]; !ok {
+				nsOrder = append(nsOrder, ns)
 			}
-			line, err := json.Marshal(rec)
+			byNS[ns] = append(byNS[ns], rec)
+		}
+
+		for _, ns := range nsOrder {
+			path := HotFilePathNS(vaultDir, ns, deviceID)
+			startIdx = CountHotLines(path)
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 			if err != nil {
-				f.Close()
-				return "", err
+				return err
 			}
-			if _, err := w.Write(line); err != nil {
-				f.Close()
-				return "", err
+			w := bufio.NewWriter(f)
+			for _, rec := range byNS[ns] {
+				if rec.ContentSHA256 == "" && rec.Content != "" {
+					rec.ContentSHA256 = ComputeContentSHA256(rec.Content)
+				}
+				if rec.Status == "" {
+					rec.Status = "ok"
+				}
+				line, err := json.Marshal(rec)
+				if err != nil {
+					f.Close()
+					return err
+				}
+				if _, err := w.Write(line); err != nil {
+					f.Close()
+					return err
+				}
+				if err := w.WriteByte('\n'); err != nil {
+					f.Close()
+					return err
+				}
 			}
-			if err := w.WriteByte('\n'); err != nil {
+			if err := w.Flush(); err != nil {
 				f.Close()
-				return "", err
+				return err
 			}
-		}
-		if err := w.Flush(); err != nil {
 			f.Close()
-			return "", err
+			lastPath = path
 		}
-		f.Close()
-		lastPath = path
-	}
-	return lastPath, nil
+		return nil
+	})
+	return lastPath, startIdx, err
 }
 
 func inferRecordNS(sourceType string) string {
@@ -292,6 +304,33 @@ type SealResult struct {
 	TotalItems   int
 	RawBytes     int64
 	PackBytes    int64
+}
+
+// NeedsSeal performs a fast, lock-free check (~0.05ms) to report whether hot/*.jsonl total size
+// has reached the vault's seal threshold (cfg.BlockMaxBytes).
+func NeedsSeal(vaultDir string, cfg model.Config) bool {
+	hotDir := filepath.Join(vaultDir, "hot")
+	entries, err := os.ReadDir(hotDir)
+	if err != nil {
+		return false
+	}
+	threshold := int64(cfg.BlockMaxBytes)
+	if threshold <= 0 {
+		threshold = 64 * 1024
+	}
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.Size() > 0 {
+			total += info.Size()
+			if total >= threshold {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Seal compresses hot/*.jsonl files into immutable .zstpack + .blocks.bin pairs under a cross-process vault lock.

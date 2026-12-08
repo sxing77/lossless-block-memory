@@ -86,6 +86,13 @@ CREATE TABLE IF NOT EXISTS meta_kv (
     k TEXT PRIMARY KEY,
     v TEXT
 );
+
+CREATE TABLE IF NOT EXISTS access_stats (
+    ref_id           TEXT PRIMARY KEY,
+    recall_count     INTEGER DEFAULT 0,
+    last_recalled_ts INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_access_recall ON access_stats(recall_count DESC, last_recalled_ts DESC);
 `
 	if _, err := db.Exec(schema); err != nil {
 		return err
@@ -729,6 +736,195 @@ func topNKeys(m map[string]int, n int) []string {
 	out := make([]string, len(arr))
 	for i, x := range arr {
 		out[i] = x.k
+	}
+	return out
+}
+
+// NoteTOCEntry represents one compact resident-index entry for `lbm brief` (MFlashKV-inspired thin index).
+type NoteTOCEntry struct {
+	RefID       string `json:"ref_id"`
+	Vault       string `json:"vault,omitempty"`
+	Namespace   string `json:"namespace"`
+	TS          int64  `json:"ts"`
+	RecallCount int    `json:"recall_count,omitempty"`
+	Title       string `json:"title"`
+}
+
+// HotChatCandidate represents a chat record recalled repeatedly, suitable for promotion into notes/pins.
+type HotChatCandidate struct {
+	RefID       string `json:"ref_id"`
+	TS          int64  `json:"ts"`
+	SessionID   string `json:"session_id,omitempty"`
+	RecallCount int    `json:"recall_count"`
+	Preview     string `json:"preview"`
+}
+
+// RecordRecallHits increments local access utility counts for explicitly recalled target ref_ids.
+// Stored in derived .cache/index.sqlite (survives Rebuild, zero Git sync pollution).
+func RecordRecallHits(v *vault.Vault, refIDs []string) {
+	if v == nil || len(refIDs) == 0 {
+		return
+	}
+	db, err := Open(v)
+	if err != nil {
+		return
+	}
+	defer db.Close()
+
+	tx, err := db.Begin()
+	if err != nil {
+		return
+	}
+	stmt, err := tx.Prepare(`
+INSERT INTO access_stats (ref_id, recall_count, last_recalled_ts)
+VALUES (?, 1, ?)
+ON CONFLICT(ref_id) DO UPDATE SET
+    recall_count = recall_count + 1,
+    last_recalled_ts = excluded.last_recalled_ts`)
+	if err != nil {
+		_ = tx.Rollback()
+		return
+	}
+	defer stmt.Close()
+
+	now := time.Now().Unix()
+	seen := make(map[string]bool, len(refIDs))
+	for _, id := range refIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		_, _ = stmt.Exec(id, now)
+	}
+	_ = tx.Commit()
+}
+
+// LoadRecallCounts returns a map of ref_id -> recall_count from local access_stats.
+func LoadRecallCounts(v *vault.Vault) map[string]int {
+	out := make(map[string]int)
+	if v == nil {
+		return out
+	}
+	db, err := Open(v)
+	if err != nil {
+		return out
+	}
+	defer db.Close()
+
+	rows, err := db.Query(`SELECT ref_id, recall_count FROM access_stats WHERE recall_count > 0`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var cnt int
+		if err := rows.Scan(&id, &cnt); err == nil {
+			out[id] = cnt
+		}
+	}
+	return out
+}
+
+// ListNotesTOC returns a compact resident table-of-contents of active notes/decisions
+// prioritized by recall utility and recency for `lbm brief`.
+func ListNotesTOC(v *vault.Vault, vaultLabel string, limit int) []NoteTOCEntry {
+	if v == nil {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	db, err := EnsureIndex(v)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	rows, err := db.Query(`
+SELECT c.ref_id, c.namespace, c.ts, COALESCE(a.recall_count, 0) AS rc, c.summary, c.preview
+FROM chunks c
+LEFT JOIN access_stats a ON a.ref_id = c.ref_id
+WHERE c.namespace = 'notes' AND c.kind IN ('pack','hot') AND c.status = 'ok'
+ORDER BY rc DESC, c.ts DESC
+LIMIT ?`, limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []NoteTOCEntry
+	for rows.Next() {
+		var e NoteTOCEntry
+		var sum, pre string
+		if err := rows.Scan(&e.RefID, &e.Namespace, &e.TS, &e.RecallCount, &sum, &pre); err != nil {
+			continue
+		}
+		title := strings.TrimSpace(sum)
+		if title == "" {
+			title = strings.TrimSpace(pre)
+		}
+		title = strings.Join(strings.Fields(title), " ")
+		runes := []rune(title)
+		if len(runes) > 52 {
+			title = string(runes[:52]) + "..."
+		}
+		e.Vault = vaultLabel
+		e.Title = title
+		out = append(out, e)
+	}
+	return out
+}
+
+// ListHotChatCandidates returns frequently recalled chat records (recall_count >= minRecalls)
+// so `lbm digest` can suggest promoting them into durable notes or pins.
+func ListHotChatCandidates(v *vault.Vault, minRecalls, limit int) []HotChatCandidate {
+	if v == nil {
+		return nil
+	}
+	if minRecalls <= 0 {
+		minRecalls = 2
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+	db, err := EnsureIndex(v)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	rows, err := db.Query(`
+SELECT c.ref_id, c.ts, c.session_id, a.recall_count, c.summary, c.preview
+FROM chunks c
+JOIN access_stats a ON a.ref_id = c.ref_id
+WHERE c.namespace = 'chat' AND c.kind IN ('pack','hot') AND a.recall_count >= ?
+ORDER BY a.recall_count DESC, a.last_recalled_ts DESC
+LIMIT ?`, minRecalls, limit)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []HotChatCandidate
+	for rows.Next() {
+		var h HotChatCandidate
+		var sum, pre string
+		if err := rows.Scan(&h.RefID, &h.TS, &h.SessionID, &h.RecallCount, &sum, &pre); err != nil {
+			continue
+		}
+		txt := strings.TrimSpace(pre)
+		if txt == "" {
+			txt = strings.TrimSpace(sum)
+		}
+		txt = strings.Join(strings.Fields(txt), " ")
+		r := []rune(txt)
+		if len(r) > 90 {
+			txt = string(r[:90]) + "..."
+		}
+		h.Preview = txt
+		out = append(out, h)
 	}
 	return out
 }

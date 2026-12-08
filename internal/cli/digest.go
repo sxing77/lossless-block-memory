@@ -291,17 +291,20 @@ func cmdDigest(args []string, stdout io.Writer) error {
 		sessions = append(sessions, *sesMap[k])
 	}
 
+	hotChats := index.ListHotChatCandidates(v, 2, 5)
+
 	if cf.asJSON {
 		return writeJSON(stdout, map[string]any{
-			"vault":      v.Config.Name,
-			"namespace":  cleanNS,
-			"since_ts":   sinceTS,
-			"total":      len(hits),
-			"sessions":   sessions,
+			"vault":               v.Config.Name,
+			"namespace":           cleanNS,
+			"since_ts":            sinceTS,
+			"total":               len(hits),
+			"sessions":            sessions,
+			"hot_chat_candidates": hotChats,
 		})
 	}
 
-	if len(hits) == 0 {
+	if len(hits) == 0 && len(hotChats) == 0 {
 		fmt.Fprintf(stdout, "No undigested records in %q (%s) since %s.\n",
 			v.Config.Name, cleanNS, time.Unix(sinceTS, 0).Format("2006-01-02 15:04"))
 		return nil
@@ -314,6 +317,17 @@ func cmdDigest(args []string, stdout io.Writer) error {
 	fmt.Fprintln(stdout, "  2. Reusable findings/decisions -> `lbm ingest --ns notes --note \"...\" [--supersedes <old_ref>]`")
 	fmt.Fprintln(stdout, "  3. Outdated/misplaced items    -> `lbm forget <ref_id>` or `lbm move <ref_id> --to <vault>/<ns>`")
 	fmt.Fprintln(stdout, "  4. Finish & advance watermark  -> `lbm digest --mark-done`")
+
+	if len(hotChats) > 0 {
+		fmt.Fprintln(stdout, "\n## Frequently Recalled Chats (consider promoting to `notes` or `pins`)")
+		for _, hc := range hotChats {
+			d := "undated"
+			if hc.TS > 0 {
+				d = time.Unix(hc.TS, 0).Format("2006-01-02")
+			}
+			fmt.Fprintf(stdout, "- [★%dx | %s | %s] (%s) %s\n", hc.RecallCount, hc.RefID, d, hc.SessionID, hc.Preview)
+		}
+	}
 
 	for i, s := range sessions {
 		fmt.Fprintf(stdout, "\n## Session %d: %s (%s, %d items)\n", i+1, s.SessionID, s.Date, s.Count)

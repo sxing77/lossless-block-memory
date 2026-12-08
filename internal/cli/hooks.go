@@ -57,6 +57,7 @@ const (
 	maxTrackedInjectedRefs = 500
 	maxAutoRecallTotalHits = 3
 	maxAutoRecallSnipRunes = 160
+	maxAutoPrefetchRunes   = 450
 	currentSessionMuteSec  = 6 * 3600 // mute current session's own turns archived in the last 6h
 )
 
@@ -305,6 +306,7 @@ func runAutoRecall(v *vault.Vault, convID, currentSessionID, prompt, cwd string,
 	seenContent := make(map[string]bool)
 	var lines []string
 	var newlyInjected []string
+	prefetched := false
 	excludeAfterTS := time.Now().Unix() - currentSessionMuteSec
 
 	searchAndFilter := func(target *vault.Vault, scopeTag string) {
@@ -379,6 +381,23 @@ func runAutoRecall(v *vault.Vault, convID, currentSessionID, prompt, cwd string,
 			nsLabel := h.Namespace
 			if nsLabel == "" {
 				nsLabel = h.SourceType
+			}
+			// Confident Auto-Prefetch (MFlashKV Lookahead analogue):
+			// For the top authoritative hit (notes/decision/pin) with strong match coverage and compact body
+			// (<= 450 runes), inline the full verbatim content directly to save an entire LLM tool-call round-trip!
+			isAuthoritative := h.Namespace == vault.NSNotes || h.Kind == "pin_lookup" || h.SourceType == "decision"
+			strongMatch := matched >= 2 || (len(qToks) == 1 && matched == 1)
+			if !prefetched && isAuthoritative && strongMatch {
+				if fullText, rerr := index.ReadContentByRef(target, h.RefID); rerr == nil {
+					cleanFull := strings.TrimSpace(fullText)
+					if cleanFull != "" && len([]rune(cleanFull)) <= maxAutoPrefetchRunes {
+						prefetched = true
+						indented := strings.ReplaceAll(cleanFull, "\n", "\n  ")
+						lines = append(lines, fmt.Sprintf("- [%s/%s:%s | %s | FULL PREFETCHED — no need to call lbm recall]\n  %s",
+							scopeTag, nsLabel, h.RefID, dateLabel, indented))
+						continue
+					}
+				}
 			}
 			lines = append(lines, fmt.Sprintf("- [%s/%s:%s | %s] (%s) %s", scopeTag, nsLabel, h.RefID, dateLabel, h.SessionID, snip))
 		}
@@ -698,16 +717,12 @@ func appendArchivedChatBatch(target *vault.Vault, recs []model.Record) {
 	if len(filtered) == 0 {
 		return
 	}
-	hotPath := pack.HotFilePathNS(target.RootDir, vault.NSChat, target.Config.DeviceID)
-	startIdx := pack.CountHotLines(hotPath)
-	if _, err := pack.AppendHot(target.RootDir, target.Config.DeviceID, filtered); err == nil {
+	if hotPath, startIdx, err := pack.AppendHotWithOffset(target.RootDir, target.Config.DeviceID, filtered); err == nil {
 		hotRel := filepath.ToSlash(filepath.Join("hot", filepath.Base(hotPath)))
-		sealRes, _ := pack.Seal(target.RootDir, target.Config, false)
-		if len(sealRes.CreatedPacks) > 0 {
-			_, _ = index.Rebuild(target)
-		} else {
-			_ = index.AppendHotRecords(target, hotRel, startIdx, filtered)
-		}
+		// Fast O(1) incremental index first so records are searchable immediately (~2ms),
+		// then offload sealing & full rebuild to a detached background worker when threshold is reached.
+		_ = index.AppendHotRecords(target, hotRel, startIdx, filtered)
+		triggerAsyncSeal(target)
 	}
 }
 

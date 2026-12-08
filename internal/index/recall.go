@@ -74,7 +74,30 @@ type RecallResult struct {
 
 // Recall fetches exact lossless items for refIDs, optionally expanding +-around neighbors
 // within the same session_id, deduplicating overlapping ranges, and assembling chronologically.
+// If a concurrent background seal/compact moved a hot file right before reading, it transparently
+// rebuilds the index once and retries (self-healing).
 func Recall(v *vault.Vault, refIDs []string, around int, attachLookups bool) (RecallResult, error) {
+	res, err := recallOnce(v, refIDs, around, attachLookups)
+	if err != nil && isMissingStoreErr(err) {
+		if _, rerr := Rebuild(v); rerr == nil {
+			return recallOnce(v, refIDs, around, attachLookups)
+		}
+	}
+	return res, err
+}
+
+func isMissingStoreErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if os.IsNotExist(err) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such file") || strings.Contains(msg, "cannot find the file") || strings.Contains(msg, "item_idx")
+}
+
+func recallOnce(v *vault.Vault, refIDs []string, around int, attachLookups bool) (RecallResult, error) {
 	if len(refIDs) == 0 {
 		return RecallResult{}, fmt.Errorf("no ref_ids provided")
 	}
@@ -159,6 +182,45 @@ func Recall(v *vault.Vault, refIDs []string, around int, attachLookups bool) (Re
 		}
 	}
 	return res, nil
+}
+
+// ReadContentByRef fetches the exact verbatim text of a single ref_id without recording a recall hit.
+// Used by Auto-Prefetch to inline compact high-authority notes directly in PreInvocation/UserPromptSubmit.
+func ReadContentByRef(v *vault.Vault, refID string) (string, error) {
+	if v == nil || strings.TrimSpace(refID) == "" {
+		return "", fmt.Errorf("empty ref_id")
+	}
+	content, err := readContentByRefOnce(v, refID)
+	if err != nil && isMissingStoreErr(err) {
+		if _, rerr := Rebuild(v); rerr == nil {
+			return readContentByRefOnce(v, refID)
+		}
+	}
+	return content, err
+}
+
+func readContentByRefOnce(v *vault.Vault, refID string) (string, error) {
+	db, err := EnsureIndex(v)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+
+	row, err := getChunkRow(db, strings.TrimSpace(refID))
+	if err != nil {
+		return "", err
+	}
+	reader, err := pack.NewLocalReader(v.RootDir, 8)
+	if err != nil {
+		return "", err
+	}
+	defer reader.Close()
+
+	item, err := materializeRow(v, reader, row, true)
+	if err != nil {
+		return "", err
+	}
+	return item.Content, nil
 }
 
 func groupIntoSegments(items []RecalledItem) []RecallSegment {
