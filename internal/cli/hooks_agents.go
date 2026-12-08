@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/lossless-block-memory/lbm/internal/guard"
 	"github.com/lossless-block-memory/lbm/internal/model"
@@ -123,6 +124,7 @@ func cmdHookClaudeCodex(client, event string, rest []string, stdin io.Reader, st
 	if err != nil || v == nil {
 		return writeJSON(stdout, map[string]any{})
 	}
+	defer logSlowHook(v.RootDir, client, event, time.Now())
 
 	switch strings.ToLower(event) {
 	case "sessionstart":
@@ -146,10 +148,10 @@ func cmdHookClaudeCodex(client, event string, rest []string, stdin io.Reader, st
 func handleCCSessionOrCompact(v *vault.Vault, eventName, sessionID string, projectOnly bool, stdout io.Writer) error {
 	// On PreCompact, reset per-session injected_ref_ids so post-compaction turns can re-recall archived memories if needed.
 	if eventName == "PreCompact" && sessionID != "" {
-		st := loadHookState(v.RootDir)
-		if cs, ok := st.Conversations[sessionID]; ok && len(cs.InjectedRefIDs) > 0 {
+		cs := loadConvState(v.RootDir, sessionID)
+		if len(cs.InjectedRefIDs) > 0 {
 			cs.InjectedRefIDs = nil
-			saveHookState(v.RootDir, st)
+			saveConvState(v.RootDir, sessionID, cs)
 		}
 	}
 	var buf bytes.Buffer
@@ -264,12 +266,7 @@ func handleCCStop(v *vault.Vault, client string, in claudeCodexHookInput, stdout
 		convID = strings.TrimSuffix(filepath.Base(in.TranscriptPath), filepath.Ext(in.TranscriptPath))
 	}
 
-	st := loadHookState(v.RootDir)
-	cs, ok := st.Conversations[convID]
-	if !ok {
-		cs = &hookConvState{}
-		st.Conversations[convID] = cs
-	}
+	cs := loadConvState(v.RootDir, convID)
 	if info.Size() <= cs.TranscriptOffset {
 		return writeJSON(stdout, noop)
 	}
@@ -327,37 +324,14 @@ func handleCCStop(v *vault.Vault, client string, in claudeCodexHookInput, stdout
 		})
 	}
 
-	cs.TranscriptOffset = info.Size()
-	saveHookState(v.RootDir, st)
-
 	if len(newRecs) == 0 {
+		cs.TranscriptOffset = info.Size()
+		saveConvState(v.RootDir, convID, cs)
 		return writeJSON(stdout, noop)
 	}
-	if v.Scope == "project" {
-		appendArchivedChatBatch(v, newRecs)
-		return writeJSON(stdout, noop)
-	}
-	if _, routedByCWD, _ := vault.MatchRouteVault(in.CWD, ""); routedByCWD != nil {
-		appendArchivedChatBatch(routedByCWD, newRecs)
-		return writeJSON(stdout, noop)
-	}
-	byTarget := make(map[string]*vault.Vault)
-	recsByTarget := make(map[string][]model.Record)
-	var targetKeys []string
-	for _, rec := range newRecs {
-		target := v
-		if _, rv, _ := vault.MatchRouteVault("", rec.Content); rv != nil {
-			target = rv
-		}
-		key := strings.ToLower(filepath.Clean(target.RootDir))
-		if _, ok := byTarget[key]; !ok {
-			byTarget[key] = target
-			targetKeys = append(targetKeys, key)
-		}
-		recsByTarget[key] = append(recsByTarget[key], rec)
-	}
-	for _, key := range targetKeys {
-		appendArchivedChatBatch(byTarget[key], recsByTarget[key])
+	if err := routeAndAppendChatBatch(v, in.CWD, newRecs); err == nil {
+		cs.TranscriptOffset = info.Size()
+		saveConvState(v.RootDir, convID, cs)
 	}
 	return writeJSON(stdout, noop)
 }

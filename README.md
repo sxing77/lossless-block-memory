@@ -118,12 +118,14 @@ lbm init --name your-work-project --no-inherit --with-hooks
 |---|---|---|
 | `lbm config` | 管理多箱联邦挂载、目录路由与业务术语词表 | `lbm config show` / `lbm config add-vault work <dir> --keywords "..."` |
 | `lbm init` | 初始化项目子脑或独立全局记忆库 | `lbm init --global --dir <dir>` / `lbm init --with-hooks` |
+| `lbm stats` | **可视化终端仪表盘**：4 抽屉分布、高频召回记忆、碎包健康度与 Git 同步状态 | `lbm stats` / `lbm stats --scope global` |
+| `lbm ui` | 启动零依赖本地 Web 控制台（仅监听 `127.0.0.1`），支持搜索、阅读原文、晋升 `notes`、逻辑删除 | `lbm ui` / `lbm ui --port 3789` |
 | `lbm brief` | 输出置顶铁律 + 进度 + **常驻核心笔记目录（Notes TOC）** + 记忆地图 | `lbm brief` / `lbm brief --project-only` |
 | `lbm pin` | 管理置顶铁律（`always` / `lookup` / `supersede`） | `lbm pin add --file 00-rules.md "规则内容"` |
 | `lbm ingest` | 幂等导入文本/目录/JSONL/资产（支持 `--ns`、`--replace`、`--supersedes`、`--link-only`） | `lbm ingest --note "新结论" --ns notes --supersedes <旧ref_id>` |
 | `lbm stash` | 管道卸载超长命令输出到 `stash` 抽屉，仅回显头尾摘要 + `ref_id` | `cmd \| lbm stash --tag log` |
 | `lbm tree` | 按目录/会话层级鸟瞰记忆库结构 | `lbm tree` / `lbm tree --depth 2` |
-| `lbm search` | 毫秒级联邦统一检索（抽屉权威 + 时间衰减 + **引用热度加权** + 去重 + 同义词扩展） | `lbm search "MPP" --ns kb` |
+| `lbm search` | 毫秒级联邦统一检索（抽屉权威 + 时间衰减 + 引用热度 + **中文短语精确加权** + 去重 + 同义词） | `lbm search "MPP" --ns kb` |
 | `lbm recall` | 联邦毫秒解压精确原文，支持 `--around` 邻域拼凑及 `--lines`/`--match` 零读放大精准切片 | `lbm recall <ref_id> --match "ERROR" --context 3` |
 | `lbm alias` | 零依赖同义词/缩写词表管理（查询与自动召回即时扩展，无需重建索引） | `lbm alias add "储能" "ESS" "BESS"` |
 | `lbm digest` | 打包未提炼对话并标出**高频召回对话晋升候选**，供 AI 周期蒸馏为 `notes`/`pins` | `lbm digest --since 7d` / `lbm digest --mark-done` |
@@ -132,10 +134,10 @@ lbm init --name your-work-project --no-inherit --with-hooks
 | `lbm restore` | 撤回之前的 `forget` 操作 | `lbm restore --ns kb` |
 | `lbm move` | 跨抽屉或跨箱安全搬家（自动给原处打墓碑） | `lbm move <ref_id> --to work/notes` |
 | `lbm compact` | 按抽屉物理重打包瘦身（支持 `--dedup-content` 去重与 `--prune-stash 30d` 淘汰零引用旧日志） | `lbm compact --dedup-content --prune-stash 30d` |
-| `lbm doctor` | 全库冷存完整性体检（逐块解压 + SHA-256 校验） | `lbm doctor --vault life` |
+| `lbm doctor` | 全库冷存 SHA-256 体检（加 `--hooks` 诊断 4 大智能体钩子配置、慢日志并实测召回延迟） | `lbm doctor --hooks` |
 | `lbm export` | 导出全库或指定抽屉为明文 JSONL 备份 | `lbm export --ns notes -o backup.jsonl` |
 | `lbm grep` | 绕过 FTS5 直接流式解压全包做正则精确扫描 | `lbm grep "MPPT.*功率" --ns kb` |
-| `lbm sync` | 封块压缩 + 重建索引（可选 `--pull` / `--push` 同步 Git） | `lbm sync --seal` / `lbm sync --pull` / `lbm sync --push` |
+| `lbm sync` | **无序 0 冲突多机同步**：按设备动态分片、零 `manifest.json` 冲突（`--seal`/`--pull`/`--push`） | `lbm sync --seal --push` |
 | `lbm verify` | 纯代码级验真：核验交付文档中的所有 `ref_id` 与文件哈希 | `lbm verify ./report.md` |
 | `lbm install-hooks` | 安装/更新智能体无感钩子 | `lbm install-hooks all --global` |
 

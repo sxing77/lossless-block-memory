@@ -247,8 +247,8 @@ func compactUnlocked(vaultDir string, cfg model.Config, targetNS string, dedupCo
 		}
 	}
 
-	// Refresh manifest.json as a clean summary from disk
-	_ = RefreshManifest(vaultDir)
+	// Remove legacy single-file manifest.json if present so multi-device Git sync never hits merge conflicts.
+	_ = os.Remove(filepath.Join(packsDir, ManifestFile))
 	return res, nil
 }
 

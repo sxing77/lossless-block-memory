@@ -414,7 +414,9 @@ func Init(rootDir, name, scope string, inheritGlobal bool) (*Vault, error) {
 	cfgPath := filepath.Join(absRoot, ConfigFileName)
 	var cfg model.Config
 	if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
-		cfg = model.DefaultConfig(name, DefaultDeviceID())
+		// Omit device_id from shared lbm.yaml so every machine derives its own device_id dynamically,
+		// preventing two machines from writing to the same hot/ or ledger/ shard filename!
+		cfg = model.DefaultConfig(name, "")
 		cfg.InheritGlobal = inheritGlobal
 		data, err := yaml.Marshal(&cfg)
 		if err != nil {
@@ -430,11 +432,12 @@ func Init(rootDir, name, scope string, inheritGlobal bool) (*Vault, error) {
 		}
 		cfg = loaded
 	}
+	cfg.DeviceID = DefaultDeviceID()
 
-	// Write .lbm/.gitignore so .cache/ is never committed even if parent repo lacks ignore rule
+	// Write .gitignore so local caches and legacy single-file manifest.json are never committed
 	giPath := filepath.Join(absRoot, ".gitignore")
 	if _, err := os.Stat(giPath); os.IsNotExist(err) {
-		_ = os.WriteFile(giPath, []byte(".cache/\nlocal/\n"), 0o644)
+		_ = os.WriteFile(giPath, []byte(".cache/\nlocal/\npacks/manifest.json\n"), 0o644)
 	}
 
 	workDir := absRoot
@@ -461,9 +464,9 @@ func Open(rootDir, scope string) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.DeviceID == "" {
-		cfg.DeviceID = DefaultDeviceID()
-	}
+	// Always derive device_id from the current machine ($LBM_DEVICE_ID or hostname) rather than
+	// shared lbm.yaml so multiple machines syncing the same Git vault never collide on hot/ or ledger/ shards.
+	cfg.DeviceID = DefaultDeviceID()
 	workDir := absRoot
 	if scope == "project" {
 		workDir = filepath.Dir(absRoot)

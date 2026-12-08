@@ -4,56 +4,76 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 )
 
 const (
 	lockFileName  = "vault.lock"
-	staleLockAge  = 30 * time.Second
-	lockPollDelay = 15 * time.Millisecond
+	lockPollDelay = 10 * time.Millisecond
 )
 
-// WithLock acquires a cross-process cooperative file lock (.cache/vault.lock) using atomic O_CREATE|O_EXCL,
-// automatically reclaiming stale locks older than 30s (crash-safe across Windows/macOS/Linux).
+var (
+	inProcLockMu sync.Mutex
+	inProcLocks  = make(map[string]*sync.Mutex)
+)
+
+func getInProcMutex(key string) *sync.Mutex {
+	inProcLockMu.Lock()
+	defer inProcLockMu.Unlock()
+	m, ok := inProcLocks[key]
+	if !ok {
+		m = &sync.Mutex{}
+		inProcLocks[key] = m
+	}
+	return m
+}
+
+// WithLock acquires a cross-process OS-level exclusive file lock (.cache/vault.lock)
+// using LockFileEx on Windows and flock on Unix. Because the OS kernel automatically
+// releases the lock on process exit or crash, there is zero stale-lock risk and no
+// fixed-age false-reclaim during long Compacts.
 func WithLock(vaultDir string, timeout time.Duration, fn func() error) error {
 	if timeout <= 0 {
-		timeout = 10 * time.Second
+		timeout = 15 * time.Second
 	}
-	cacheDir := filepath.Join(vaultDir, ".cache")
+	absDir, err := filepath.Abs(vaultDir)
+	if err != nil {
+		absDir = vaultDir
+	}
+	cacheDir := filepath.Join(absDir, ".cache")
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return err
 	}
-	lockPath := filepath.Join(cacheDir, lockFileName)
-	deadline := time.Now().Add(timeout)
 
-	var lockFile *os.File
+	// Serialize same-process goroutines first (instantaneous, zero polling)
+	pm := getInProcMutex(strings.ToLower(filepath.Clean(absDir)))
+	pm.Lock()
+	defer pm.Unlock()
+
+	lockPath := filepath.Join(cacheDir, lockFileName)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return fmt.Errorf("open vault lock %s: %w", lockPath, err)
+	}
+	defer f.Close()
+
+	deadline := time.Now().Add(timeout)
 	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "pid=%d ts=%d\n", os.Getpid(), time.Now().Unix())
-			lockFile = f
+		ok, lerr := tryOSLock(f)
+		if lerr != nil {
+			return fmt.Errorf("acquire vault lock %s: %w", lockPath, lerr)
+		}
+		if ok {
 			break
-		}
-		if !os.IsExist(err) {
-			return fmt.Errorf("acquire vault lock: %w", err)
-		}
-		// Check if existing lock is stale (process crashed)
-		if info, serr := os.Stat(lockPath); serr == nil && time.Since(info.ModTime()) > staleLockAge {
-			_ = os.Remove(lockPath)
-			continue
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timeout waiting for vault lock %s", lockPath)
 		}
 		time.Sleep(lockPollDelay)
 	}
-
-	defer func() {
-		if lockFile != nil {
-			_ = lockFile.Close()
-		}
-		_ = os.Remove(lockPath)
-	}()
+	defer osUnlock(f)
 
 	return fn()
 }

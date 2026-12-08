@@ -100,16 +100,41 @@ func DiscoverPacks(vaultDir string) ([]DiscoveredPack, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Sort chronologically by filename (p-YYYYMMDD-...) so newer replacements naturally win on Rebuild
+	// Sort chronologically by pack timestamp (p-YYYYMMDD-HHMMSS-... > legacy p-YYYYMMDD-...)
+	// so newer replacements/moves on the same day ALWAYS win deterministically on Rebuild/Compact.
 	sort.Slice(out, func(i, j int) bool {
-		bi := filepath.Base(out[i].PackFile)
-		bj := filepath.Base(out[j].PackFile)
-		if bi != bj {
-			return bi < bj
+		ki := packSortKey(filepath.Base(out[i].PackFile))
+		kj := packSortKey(filepath.Base(out[j].PackFile))
+		if ki != kj {
+			return ki < kj
 		}
 		return out[i].PackFile < out[j].PackFile
 	})
 	return out, nil
+}
+
+func packSortKey(base string) string {
+	// New format: p-YYYYMMDD-HHMMSS-<hash>.zstpack (len >= 20, dashes at 1, 10, 17)
+	if len(base) >= 18 && strings.HasPrefix(base, "p-") && base[10] == '-' && base[17] == '-' && isAllDigits(base[2:10]) && isAllDigits(base[11:17]) {
+		return base[2:10] + "-" + base[11:17] + "-" + base[18:]
+	}
+	// Legacy format: p-YYYYMMDD-<hash>.zstpack -> sorts before any timestamped pack on the same day
+	if len(base) >= 12 && strings.HasPrefix(base, "p-") && base[10] == '-' && isAllDigits(base[2:10]) {
+		return base[2:10] + "-000000-" + base[11:]
+	}
+	return base
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func sanitizeID(s string) string {
@@ -413,11 +438,6 @@ func sealUnlocked(vaultDir string, cfg model.Config, force bool) (SealResult, er
 	}
 	defer enc.Close()
 
-	manifest, err := LoadManifest(vaultDir)
-	if err != nil {
-		return SealResult{}, err
-	}
-
 	// Group records strictly by namespace so unrelated topics NEVER mix in the same .zstpack!
 	byNS := make(map[string][]model.Record)
 	for _, rec := range allRecords {
@@ -466,7 +486,6 @@ func sealUnlocked(vaultDir string, cfg model.Config, force bool) (SealResult, er
 			if err != nil {
 				return SealResult{}, err
 			}
-			manifest.Packs = append(manifest.Packs, entry)
 			res.CreatedPacks = append(res.CreatedPacks, entry)
 			res.TotalItems += entry.ItemCount
 			res.RawBytes += entry.RawBytes
@@ -474,11 +493,8 @@ func sealUnlocked(vaultDir string, cfg model.Config, force bool) (SealResult, er
 		}
 	}
 
-	if err := SaveManifest(vaultDir, manifest); err != nil {
-		return SealResult{}, err
-	}
-
-	// Archive sealed hot files into .cache/sealed_hot/ (7-day local rolling safety net, never synced to Git)
+	// Zero-conflict design: do NOT write packs/manifest.json (packs are discovered directly from disk).
+	// Archive sealed hot files into .cache/sealed_hot/ (7-day local rolling safety net, never synced to Git).
 	if err := archiveSealedHotFiles(vaultDir, hotFiles); err != nil {
 		return res, fmt.Errorf("seal succeeded but failed to archive hot files: %w", err)
 	}
@@ -584,14 +600,18 @@ func writeOnePack(nsPacksDir, ns string, enc *zstd.Encoder, recs []model.Record,
 	sum := sha256.Sum256(packBytes)
 	hexSum := hex.EncodeToString(sum[:])
 	shortHash := hexSum[:8]
-	packID := fmt.Sprintf("p-%s-%s", time.Now().Format("20060102"), shortHash)
+	nowTime := time.Now()
+	packID := fmt.Sprintf("p-%s-%s", nowTime.Format("20060102-150405"), shortHash)
 
 	packFile := packID + ".zstpack"
 	blocksFile := packID + ".blocks.bin"
 
-	// Ensure unique filename if same second + same content
-	if _, err := os.Stat(filepath.Join(nsPacksDir, packFile)); err == nil {
-		packID = fmt.Sprintf("p-%s-%s", time.Now().Format("20060102-150405"), hexSum[:8])
+	// Ensure unique filename if two packs are sealed within the exact same second with identical content
+	for seq := 1; seq < 1000; seq++ {
+		if _, err := os.Stat(filepath.Join(nsPacksDir, packFile)); os.IsNotExist(err) {
+			break
+		}
+		packID = fmt.Sprintf("p-%s-%03d-%s", nowTime.Format("20060102-150405"), seq, shortHash)
 		packFile = packID + ".zstpack"
 		blocksFile = packID + ".blocks.bin"
 	}

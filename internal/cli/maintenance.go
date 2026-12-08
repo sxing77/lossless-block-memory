@@ -334,7 +334,9 @@ func cmdCompact(args []string, stdout io.Writer) error {
 func cmdDoctor(args []string, stdout io.Writer) (int, error) {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	var cf commonFlags
+	var checkHooks bool
 	bindCommonFlags(fs, &cf)
+	fs.BoolVar(&checkHooks, "hooks", false, "Also inspect installed agent lifecycle hooks, slow log & probe recall latency")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return 2, err
 	}
@@ -346,8 +348,17 @@ func cmdDoctor(args []string, stdout io.Writer) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	var hookDiag *hookDoctorReport
+	if checkHooks {
+		hd := diagnoseHooks(v)
+		hookDiag = &hd
+	}
 	if cf.asJSON {
-		_ = writeJSON(stdout, rep)
+		if hookDiag != nil {
+			_ = writeJSON(stdout, map[string]any{"storage": rep, "hooks": hookDiag})
+		} else {
+			_ = writeJSON(stdout, rep)
+		}
 		if !rep.Healthy {
 			return 1, nil
 		}
@@ -360,8 +371,14 @@ func cmdDoctor(args []string, stdout io.Writer) (int, error) {
 	fmt.Fprintf(stdout, "=== LBM DOCTOR [%s]: %s ===\n", status, v.Config.Name)
 	fmt.Fprintf(stdout, "Packs: %d | Blocks: %d | Hot files: %d | Records verified: %d | Hash mismatches: %d\n",
 		rep.PacksChecked, rep.BlocksChecked, rep.HotFilesChecked, rep.RecordsChecked, rep.HashMismatches)
+	if rep.PacksChecked > 24 {
+		fmt.Fprintf(stdout, "[TIP] %d pack files detected; run `lbm compact` to merge fragmented packs.\n", rep.PacksChecked)
+	}
 	for _, iss := range rep.Issues {
 		fmt.Fprintf(stdout, "  [ISSUE] %s\n", iss)
+	}
+	if hookDiag != nil {
+		printHookDoctorReport(stdout, *hookDiag)
 	}
 	if !rep.Healthy {
 		return 1, nil

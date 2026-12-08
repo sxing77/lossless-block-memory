@@ -246,7 +246,7 @@ LIMIT ?`, whereClause)
 	}
 
 	if useFTS {
-		applyAuthorityAndRecencyBoost(hits, time.Now().Unix())
+		applyAuthorityAndRecencyBoost(hits, opts.Query, time.Now().Unix())
 		sort.SliceStable(hits, func(i, j int) bool {
 			if hits[i].Score != hits[j].Score {
 				return hits[i].Score < hits[j].Score // lower (more negative) is better
@@ -269,9 +269,19 @@ LIMIT ?`, whereClause)
 	return res, nil
 }
 
-// applyAuthorityAndRecencyBoost adjusts BM25 scores by drawer authority (pins/decisions > notes > kb > chat > stash)
-// and gentle time-decay (stronger for episodic chat/stash, near-flat for evergreen notes/kb).
-func applyAuthorityAndRecencyBoost(hits []SearchHit, nowTS int64) {
+// applyAuthorityAndRecencyBoost adjusts BM25 scores by drawer authority (pins/decisions > notes > kb > chat > stash),
+// gentle time-decay (stronger for episodic chat/stash, near-flat for evergreen notes/kb), recall utility,
+// and exact contiguous phrase match bonus (dramatically improves multi-char Chinese proper noun precision).
+func applyAuthorityAndRecencyBoost(hits []SearchHit, rawQuery string, nowTS int64) {
+	// Extract normalized multi-char phrases (>= 3 runes) for contiguous substring bonus
+	var phrases []string
+	for _, field := range strings.Fields(tokenizer.Normalize(rawQuery)) {
+		clean := strings.Trim(field, `"'*()[]`)
+		if len([]rune(clean)) >= 3 {
+			phrases = append(phrases, clean)
+		}
+	}
+
 	for i := range hits {
 		base := -hits[i].Score
 		if base <= 0 {
@@ -312,7 +322,22 @@ func applyAuthorityAndRecencyBoost(hits []SearchHit, nowTS int64) {
 			}
 			utility = 1.0 + 0.08*u
 		}
-		hits[i].Score = -(base * weight * recency * utility)
+		// Exact contiguous phrase bonus (1.22x): elevates hits containing the intact Chinese/technical
+		// proper noun over longer documents that only contain scattered CJK bigrams.
+		phraseBonus := 1.0
+		if len(phrases) > 0 {
+			hay := tokenizer.Normalize(hits[i].Summary + " " + hits[i].Preview + " " + hits[i].SourcePath)
+			matchedPhrases := 0
+			for _, p := range phrases {
+				if strings.Contains(hay, p) {
+					matchedPhrases++
+				}
+			}
+			if matchedPhrases > 0 {
+				phraseBonus = 1.0 + 0.22*(float64(matchedPhrases)/float64(len(phrases)))
+			}
+		}
+		hits[i].Score = -(base * weight * recency * utility * phraseBonus)
 	}
 }
 

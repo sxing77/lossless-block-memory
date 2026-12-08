@@ -62,6 +62,23 @@ func cmdBgSeal(args []string, stdout io.Writer) error {
 		return err
 	}
 	if len(sealRes.CreatedPacks) > 0 {
+		// Auto-defrag: if any single namespace drawer has accumulated > 24 fragmented small packs,
+		// quietly compact that drawer in the background so the vault stays crisp (~3-8 packs).
+		if discovered, derr := pack.DiscoverPacks(v.RootDir); derr == nil {
+			byNS := make(map[string]int)
+			for _, dp := range discovered {
+				if dp.Namespace != "" && dp.Namespace != "default" {
+					byNS[dp.Namespace]++
+				}
+			}
+			for ns, cnt := range byNS {
+				if cnt > 24 {
+					if tb, terr := vault.LoadTombstones(v); terr == nil {
+						_, _ = pack.Compact(v.RootDir, v.Config, ns, false, tb.IsDeleted)
+					}
+				}
+			}
+		}
 		stats, err := index.Rebuild(v)
 		if err != nil {
 			return err

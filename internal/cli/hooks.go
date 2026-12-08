@@ -90,31 +90,98 @@ type hookStateStore struct {
 	Conversations map[string]*hookConvState `json:"conversations"`
 }
 
-func loadHookState(vaultDir string) hookStateStore {
-	p := filepath.Join(vaultDir, ".cache", "hook_state.json")
-	data, err := os.ReadFile(p)
-	if err != nil {
-		return hookStateStore{Conversations: make(map[string]*hookConvState)}
+func safeConvFileKey(convID string) string {
+	if convID == "" {
+		return "default"
 	}
-	var st hookStateStore
-	if err := json.Unmarshal(data, &st); err != nil || st.Conversations == nil {
-		return hookStateStore{Conversations: make(map[string]*hookConvState)}
+	var b strings.Builder
+	for _, r := range convID {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
 	}
-	return st
+	s := b.String()
+	if len(s) > 48 {
+		s = s[:48]
+	}
+	if s == "" {
+		return "default"
+	}
+	return s
 }
 
-func saveHookState(vaultDir string, st hookStateStore) {
-	cacheDir := filepath.Join(vaultDir, ".cache")
-	_ = os.MkdirAll(cacheDir, 0o755)
-	p := filepath.Join(cacheDir, "hook_state.json")
-	data, err := json.MarshalIndent(st, "", "  ")
+// loadConvState loads per-conversation state from .cache/hooks/<convID>.json (eliminating multi-window
+// overwrites on a shared hook_state.json), falling back transparently to legacy hook_state.json if present.
+func loadConvState(vaultDir, convID string) *hookConvState {
+	p := filepath.Join(vaultDir, ".cache", "hooks", safeConvFileKey(convID)+".json")
+	if data, err := os.ReadFile(p); err == nil {
+		var cs hookConvState
+		if err := json.Unmarshal(data, &cs); err == nil {
+			return &cs
+		}
+	}
+	// Seamless migration from legacy shared .cache/hook_state.json
+	legacyPath := filepath.Join(vaultDir, ".cache", "hook_state.json")
+	if data, err := os.ReadFile(legacyPath); err == nil {
+		var st hookStateStore
+		if err := json.Unmarshal(data, &st); err == nil && st.Conversations != nil {
+			if cs, ok := st.Conversations[convID]; ok && cs != nil {
+				return cs
+			}
+		}
+	}
+	return &hookConvState{}
+}
+
+// saveConvState atomically persists one conversation's hook state into .cache/hooks/<convID>.json
+// and opportunistically prunes conversation state files untouched for > 30 days.
+func saveConvState(vaultDir, convID string, cs *hookConvState) {
+	if cs == nil {
+		return
+	}
+	dir := filepath.Join(vaultDir, ".cache", "hooks")
+	_ = os.MkdirAll(dir, 0o755)
+	p := filepath.Join(dir, safeConvFileKey(convID)+".json")
+	data, err := json.MarshalIndent(cs, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp := p + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
 	if err := os.WriteFile(tmp, data, 0o644); err == nil {
 		_ = os.Rename(tmp, p)
 	}
+	// Lightweight opportunistic pruning of >30-day-old hook state shards
+	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 64 {
+		cutoff := time.Now().Add(-30 * 24 * time.Hour)
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			if info, ierr := e.Info(); ierr == nil && info.ModTime().Before(cutoff) {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+}
+
+// logSlowHook records hook invocations exceeding 150ms to .cache/hook_slow.log for instant troubleshooting.
+func logSlowHook(vaultDir, client, event string, started time.Time) {
+	elapsed := time.Since(started)
+	if elapsed < 150*time.Millisecond {
+		return
+	}
+	cacheDir := filepath.Join(vaultDir, ".cache")
+	_ = os.MkdirAll(cacheDir, 0o755)
+	p := filepath.Join(cacheDir, "hook_slow.log")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = fmt.Fprintf(f, "%s client=%s event=%s elapsed_ms=%d\n",
+		time.Now().Format("2006-01-02 15:04:05"), client, event, elapsed.Milliseconds())
 }
 
 func resolveVaultForHook(explicitVault string, in agyHookInput) (*vault.Vault, error) {
@@ -201,6 +268,7 @@ func cmdHookAntigravity(event string, rest []string, stdin io.Reader, stdout io.
 		}
 		return writeJSON(stdout, map[string]any{})
 	}
+	defer logSlowHook(v.RootDir, "antigravity", event, time.Now())
 
 	switch strings.ToLower(event) {
 	case "sessionstart":
@@ -288,12 +356,7 @@ func runAutoRecall(v *vault.Vault, convID, currentSessionID, prompt, cwd string,
 		convID = "default"
 	}
 
-	st := loadHookState(v.RootDir)
-	cs, ok := st.Conversations[convID]
-	if !ok {
-		cs = &hookConvState{}
-		st.Conversations[convID] = cs
-	}
+	cs := loadConvState(v.RootDir, convID)
 	if dedupSamePrompt && cs.LastUserInput == prompt {
 		return "", false
 	}
@@ -424,7 +487,7 @@ func runAutoRecall(v *vault.Vault, convID, currentSessionID, prompt, cwd string,
 	}
 
 	cs.recordInjected(newlyInjected)
-	saveHookState(v.RootDir, st)
+	saveConvState(v.RootDir, convID, cs)
 
 	if len(lines) == 0 {
 		return "", false
@@ -591,12 +654,7 @@ func handleAgyStop(v *vault.Vault, in agyHookInput, stdout io.Writer) error {
 		convID = filepath.Base(filepath.Dir(in.TranscriptPath))
 	}
 
-	st := loadHookState(v.RootDir)
-	cs, ok := st.Conversations[convID]
-	if !ok {
-		cs = &hookConvState{}
-		st.Conversations[convID] = cs
-	}
+	cs := loadConvState(v.RootDir, convID)
 	if info.Size() <= cs.TranscriptOffset {
 		return writeJSON(stdout, noop)
 	}
@@ -670,26 +728,29 @@ func handleAgyStop(v *vault.Vault, in agyHookInput, stdout io.Writer) error {
 		})
 	}
 
-	cs.TranscriptOffset = info.Size()
-	saveHookState(v.RootDir, st)
-
 	if len(newRecs) == 0 {
+		cs.TranscriptOffset = info.Size()
+		saveConvState(v.RootDir, convID, cs)
 		return writeJSON(stdout, noop)
 	}
 
-	// Route turns deterministically by cwd + industry terminology keywords when not inside an explicit project vault
+	// Route turns deterministically by cwd + industry terminology keywords when not inside an explicit project vault.
+	// Crash-safe cursor discipline: ONLY persist TranscriptOffset AFTER all target vault writes succeed!
+	if err := routeAndAppendChatBatch(v, in.CWD, newRecs); err == nil {
+		cs.TranscriptOffset = info.Size()
+		saveConvState(v.RootDir, convID, cs)
+	}
+
+	return writeJSON(stdout, noop)
+}
+
+func routeAndAppendChatBatch(v *vault.Vault, cwd string, newRecs []model.Record) error {
 	if v.Scope == "project" {
-		appendArchivedChatBatch(v, newRecs)
-		return writeJSON(stdout, noop)
+		return appendArchivedChatBatch(v, newRecs)
 	}
-
-	// Check if cwd matches a hard route first; otherwise route each turn by terminology keywords!
-	if _, routedByCWD, _ := vault.MatchRouteVault(in.CWD, ""); routedByCWD != nil {
-		appendArchivedChatBatch(routedByCWD, newRecs)
-		return writeJSON(stdout, noop)
+	if _, routedByCWD, _ := vault.MatchRouteVault(cwd, ""); routedByCWD != nil {
+		return appendArchivedChatBatch(routedByCWD, newRecs)
 	}
-
-	// Group turns by keyword-routed vault (defaults to v)
 	byTarget := make(map[string]*vault.Vault)
 	recsByTarget := make(map[string][]model.Record)
 	var targetKeys []string
@@ -706,24 +767,28 @@ func handleAgyStop(v *vault.Vault, in agyHookInput, stdout io.Writer) error {
 		recsByTarget[key] = append(recsByTarget[key], rec)
 	}
 	for _, key := range targetKeys {
-		appendArchivedChatBatch(byTarget[key], recsByTarget[key])
+		if err := appendArchivedChatBatch(byTarget[key], recsByTarget[key]); err != nil {
+			return err
+		}
 	}
-
-	return writeJSON(stdout, noop)
+	return nil
 }
 
-func appendArchivedChatBatch(target *vault.Vault, recs []model.Record) {
+func appendArchivedChatBatch(target *vault.Vault, recs []model.Record) error {
 	filtered := filterNewTranscriptRecords(target, recs)
 	if len(filtered) == 0 {
-		return
+		return nil
 	}
-	if hotPath, startIdx, err := pack.AppendHotWithOffset(target.RootDir, target.Config.DeviceID, filtered); err == nil {
-		hotRel := filepath.ToSlash(filepath.Join("hot", filepath.Base(hotPath)))
-		// Fast O(1) incremental index first so records are searchable immediately (~2ms),
-		// then offload sealing & full rebuild to a detached background worker when threshold is reached.
-		_ = index.AppendHotRecords(target, hotRel, startIdx, filtered)
-		triggerAsyncSeal(target)
+	hotPath, startIdx, err := pack.AppendHotWithOffset(target.RootDir, target.Config.DeviceID, filtered)
+	if err != nil {
+		return err
 	}
+	hotRel := filepath.ToSlash(filepath.Join("hot", filepath.Base(hotPath)))
+	// Fast O(1) incremental index first so records are searchable immediately (~2ms),
+	// then offload sealing & full rebuild to a detached background worker when threshold is reached.
+	_ = index.AppendHotRecords(target, hotRel, startIdx, filtered)
+	triggerAsyncSeal(target)
+	return nil
 }
 
 func shortConvID(id string) string {

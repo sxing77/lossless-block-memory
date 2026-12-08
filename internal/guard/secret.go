@@ -17,11 +17,15 @@ type rule struct {
 }
 
 var secretRules = []rule{
+	{name: "Private Key Block", re: regexp.MustCompile(`(?s)-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----.*?-----END (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----`)},
+	{name: "Private Key Header", re: regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----`)},
 	{name: "OpenAI/Anthropic API Key", re: regexp.MustCompile(`\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b`)},
+	{name: "Google/Gemini API Key", re: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{30,45}\b`)},
 	{name: "GitHub Token", re: regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b`)},
 	{name: "GitHub Fine-Grained PAT", re: regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{22,}\b`)},
+	{name: "Slack Token", re: regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`)},
 	{name: "AWS Access Key ID", re: regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
-	{name: "Private Key Block", re: regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----`)},
+	{name: "Bearer Auth Token", re: regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._-]{24,}`)},
 	{name: "Database DSN with Password", re: regexp.MustCompile(`\b(?:postgres|postgresql|mysql|mongodb|redis)://[^:\s/]+:[^@\s/]{4,}@[^\s/]+`)},
 }
 
