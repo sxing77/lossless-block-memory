@@ -147,6 +147,18 @@ func sanitizeID(s string) string {
 	return b.String()
 }
 
+// Bound scanning by the actual file, allowing recovery of older, escaped
+// JSON lines that exceed the ingest limit. Scanner grows only as needed.
+func hotScanner(f *os.File) *bufio.Scanner {
+	s := bufio.NewScanner(f)
+	limit := 16 << 20
+	if st, err := f.Stat(); err == nil && st.Size() >= int64(limit) {
+		limit = int(min(st.Size(), int64(^uint(0)>>1)-1)) + 1
+	}
+	s.Buffer(make([]byte, 64<<10), limit)
+	return s
+}
+
 // CountHotLines counts existing non-empty lines in a hot JSONL file (for incremental indexing offset).
 func CountHotLines(path string) int {
 	f, err := os.Open(path)
@@ -154,8 +166,7 @@ func CountHotLines(path string) int {
 		return 0
 	}
 	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	scanner := hotScanner(f)
 	n := 0
 	for scanner.Scan() {
 		if len(bytes.TrimSpace(scanner.Bytes())) > 0 {
@@ -178,67 +189,78 @@ func AppendHotWithOffset(vaultDir, deviceID string, records []model.Record) (str
 	if len(records) == 0 {
 		return "", 0, nil
 	}
+	var path string
+	var offset int
+	err := vault.WithLock(vaultDir, 15*time.Second, func() error {
+		var err error
+		path, offset, err = AppendHotLocked(vaultDir, deviceID, records)
+		return err
+	})
+	return path, offset, err
+}
+
+// AppendHotLocked requires the caller to hold vault.WithLock through indexing.
+func AppendHotLocked(vaultDir, deviceID string, records []model.Record) (string, int, error) {
 	var lastPath string
 	var startIdx int
-	err := vault.WithLock(vaultDir, 15*time.Second, func() error {
-		hotDir := filepath.Join(vaultDir, "hot")
-		if err := os.MkdirAll(hotDir, 0o755); err != nil {
-			return err
-		}
+	hotDir := filepath.Join(vaultDir, "hot")
+	if err := os.MkdirAll(hotDir, 0o755); err != nil {
+		return "", 0, err
+	}
 
-		byNS := make(map[string][]model.Record)
-		var nsOrder []string
-		for _, rec := range records {
-			ns := rec.Namespace
-			if ns == "" {
-				ns = inferRecordNS(rec.SourceType)
-				rec.Namespace = ns
-			}
-			if _, ok := byNS[ns]; !ok {
-				nsOrder = append(nsOrder, ns)
-			}
-			byNS[ns] = append(byNS[ns], rec)
+	byNS := make(map[string][]model.Record)
+	var nsOrder []string
+	for _, rec := range records {
+		ns := rec.Namespace
+		if ns == "" {
+			ns = inferRecordNS(rec.SourceType)
+			rec.Namespace = ns
 		}
+		if _, ok := byNS[ns]; !ok {
+			nsOrder = append(nsOrder, ns)
+		}
+		byNS[ns] = append(byNS[ns], rec)
+	}
 
-		for _, ns := range nsOrder {
-			path := HotFilePathNS(vaultDir, ns, deviceID)
-			startIdx = CountHotLines(path)
-			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	for _, ns := range nsOrder {
+		path := HotFilePathNS(vaultDir, ns, deviceID)
+		startIdx = CountHotLines(path)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return "", 0, err
+		}
+		w := bufio.NewWriter(f)
+		for _, rec := range byNS[ns] {
+			if rec.ContentSHA256 == "" && rec.Content != "" {
+				rec.ContentSHA256 = ComputeContentSHA256(rec.Content)
+			}
+			if rec.Status == "" {
+				rec.Status = "ok"
+			}
+			line, err := json.Marshal(rec)
 			if err != nil {
-				return err
-			}
-			w := bufio.NewWriter(f)
-			for _, rec := range byNS[ns] {
-				if rec.ContentSHA256 == "" && rec.Content != "" {
-					rec.ContentSHA256 = ComputeContentSHA256(rec.Content)
-				}
-				if rec.Status == "" {
-					rec.Status = "ok"
-				}
-				line, err := json.Marshal(rec)
-				if err != nil {
-					f.Close()
-					return err
-				}
-				if _, err := w.Write(line); err != nil {
-					f.Close()
-					return err
-				}
-				if err := w.WriteByte('\n'); err != nil {
-					f.Close()
-					return err
-				}
-			}
-			if err := w.Flush(); err != nil {
 				f.Close()
-				return err
+				return "", 0, err
 			}
-			f.Close()
-			lastPath = path
+			if _, err := w.Write(line); err != nil {
+				f.Close()
+				return "", 0, err
+			}
+			if err := w.WriteByte('\n'); err != nil {
+				f.Close()
+				return "", 0, err
+			}
 		}
-		return nil
-	})
-	return lastPath, startIdx, err
+		if err := w.Flush(); err != nil {
+			f.Close()
+			return "", 0, err
+		}
+		if err := f.Close(); err != nil {
+			return "", 0, err
+		}
+		lastPath = path
+	}
+	return lastPath, startIdx, nil
 }
 
 func inferRecordNS(sourceType string) string {
@@ -302,9 +324,7 @@ func ReadHotFile(path string) ([]model.Record, error) {
 	defer f.Close()
 
 	var recs []model.Record
-	scanner := bufio.NewScanner(f)
-	// Support large single records up to 16MB
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	scanner := hotScanner(f)
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
@@ -454,6 +474,11 @@ func sealUnlocked(vaultDir string, cfg model.Config, force bool) (SealResult, er
 	}
 	sort.Strings(nsKeys)
 
+	existing, err := DiscoverPacks(vaultDir)
+	if err != nil {
+		return SealResult{}, err
+	}
+	clock := newPackClock(existing)
 	res := SealResult{SealedFiles: len(hotFiles)}
 
 	for _, ns := range nsKeys {
@@ -482,7 +507,7 @@ func sealUnlocked(vaultDir string, cfg model.Config, force bool) (SealResult, er
 				idx++
 			}
 
-			entry, err := writeOnePack(nsPacksDir, ns, enc, packRecs, blockMaxBytes, blockMaxItems)
+			entry, err := clock.writeOnePack(nsPacksDir, ns, enc, packRecs, blockMaxBytes, blockMaxItems)
 			if err != nil {
 				return SealResult{}, err
 			}
@@ -506,7 +531,7 @@ func archiveSealedHotFiles(vaultDir string, hotFiles []string) error {
 	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
 		return err
 	}
-	stamp := time.Now().Format("20060102-150405")
+	stamp := time.Now().Format("20060102-150405.000000000")
 	for _, hf := range hotFiles {
 		dest := filepath.Join(archiveDir, fmt.Sprintf("%s-%s", stamp, filepath.Base(hf)))
 		if err := os.Rename(hf, dest); err != nil {
@@ -549,7 +574,39 @@ func archiveSealedHotFiles(vaultDir string, hotFiles []string) error {
 	return nil
 }
 
-func writeOnePack(nsPacksDir, ns string, enc *zstd.Encoder, recs []model.Record, blockMaxBytes, blockMaxItems int) (model.PackEntry, error) {
+// Allocate sortable names while holding the vault lock. The z marker sorts
+// after legacy hexadecimal suffixes, even on coarse or regressing clocks.
+type packClock struct{ last time.Time }
+
+func newPackClock(existing []DiscoveredPack) packClock {
+	var c packClock
+	for _, dp := range existing {
+		name := filepath.Base(dp.PackFile)
+		if len(name) < 18 || !strings.HasPrefix(name, "p-") {
+			continue
+		}
+		stamp := name[2:17]
+		if len(name) >= 29 && name[17:19] == "-z" && name[28] == '-' {
+			stamp += "." + name[19:28]
+		}
+		if t, err := time.Parse("20060102-150405", stamp); err == nil && t.After(c.last) {
+			c.last = t
+		}
+	}
+	return c
+}
+
+func (c *packClock) next(now time.Time) string {
+	// Use the existing local calendar convention, with a monotonic wall-clock floor.
+	t := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), time.UTC)
+	if !t.After(c.last) {
+		t = c.last.Add(time.Nanosecond)
+	}
+	c.last = t
+	return fmt.Sprintf("p-%s-z%09d", t.Format("20060102-150405"), t.Nanosecond())
+}
+
+func (clock *packClock) writeOnePack(nsPacksDir, ns string, enc *zstd.Encoder, recs []model.Record, blockMaxBytes, blockMaxItems int) (model.PackEntry, error) {
 	var packBuf bytes.Buffer
 	var offsets []uint64
 	offsets = append(offsets, 0)
@@ -600,21 +657,9 @@ func writeOnePack(nsPacksDir, ns string, enc *zstd.Encoder, recs []model.Record,
 	sum := sha256.Sum256(packBytes)
 	hexSum := hex.EncodeToString(sum[:])
 	shortHash := hexSum[:8]
-	nowTime := time.Now()
-	packID := fmt.Sprintf("p-%s-%s", nowTime.Format("20060102-150405"), shortHash)
-
+	packID := clock.next(time.Now()) + "-" + shortHash
 	packFile := packID + ".zstpack"
 	blocksFile := packID + ".blocks.bin"
-
-	// Ensure unique filename if two packs are sealed within the exact same second with identical content
-	for seq := 1; seq < 1000; seq++ {
-		if _, err := os.Stat(filepath.Join(nsPacksDir, packFile)); os.IsNotExist(err) {
-			break
-		}
-		packID = fmt.Sprintf("p-%s-%03d-%s", nowTime.Format("20060102-150405"), seq, shortHash)
-		packFile = packID + ".zstpack"
-		blocksFile = packID + ".blocks.bin"
-	}
 
 	if err := os.WriteFile(filepath.Join(nsPacksDir, packFile), packBytes, 0o644); err != nil {
 		return model.PackEntry{}, err

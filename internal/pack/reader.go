@@ -238,7 +238,7 @@ func (r *Reader) IterPack(packFile string, fn func(blockIdx, itemIdx int, rec mo
 func parseJSONLRecords(raw []byte) ([]model.Record, error) {
 	var recs []model.Record
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), len(raw)+1)
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {

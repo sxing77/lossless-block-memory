@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -144,13 +145,16 @@ func TestAntigravityHooksEndToEnd(t *testing.T) {
 	}
 
 	// 4. Test real `lbm wrap` execution: small passthrough vs large auto-stash
-	smallB64 := base64.StdEncoding.EncodeToString([]byte("Write-Output 'hello-passthrough'"))
+	smallB64 := base64.StdEncoding.EncodeToString([]byte("echo hello-passthrough"))
 	smallOut := mustRunLBM(t, "", "wrap", "--vault", projDir, "--threshold", "1024", "--b64", smallB64)
 	if !strings.Contains(smallOut, "hello-passthrough") || strings.Contains(smallOut, "AUTO-STASHED") {
 		t.Fatalf("small command should pass through untouched:\n%s", smallOut)
 	}
 
 	bigCmd := "1..200 | ForEach-Object { Write-Output ('BUILD_LOG_LINE_' + $_.ToString('D4') + ': compiling very verbose diagnostic output payload') }"
+	if runtime.GOOS != "windows" {
+		bigCmd = `i=1; while [ "$i" -le 200 ]; do printf 'BUILD_LOG_LINE_%04d: compiling very verbose diagnostic output payload\n' "$i"; i=$((i+1)); done`
+	}
 	bigB64 := base64.StdEncoding.EncodeToString([]byte(bigCmd))
 	bigOut := mustRunLBM(t, "", "wrap", "--vault", projDir, "--threshold", "1024", "--b64", bigB64)
 	if !strings.Contains(bigOut, "[LBM AUTO-STASHED]") || !strings.Contains(bigOut, "lines omitted") {

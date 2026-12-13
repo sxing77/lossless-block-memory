@@ -316,7 +316,7 @@ func cmdCompact(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_ = vault.ClearTombstoneFiles(v, ns)
+	// Offline peers can still return old packs. Keep their deletion history.
 	stats, err := index.Rebuild(v)
 	if err != nil {
 		return err

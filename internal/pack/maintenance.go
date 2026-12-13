@@ -3,6 +3,7 @@ package pack
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,13 +23,13 @@ type IsDeletedFn func(refID, ns string, ts int64) bool
 
 // CompactResult summarizes a physical compaction run.
 type CompactResult struct {
-	ScannedPacks   int   `json:"scanned_packs"`
-	ScannedRecords int   `json:"scanned_records"`
-	KeptRecords    int   `json:"kept_records"`
-	DroppedRecords int   `json:"dropped_records"`
-	NewPacks       int   `json:"new_packs"`
-	OldBytes       int64 `json:"old_bytes"`
-	NewBytes       int64 `json:"new_bytes"`
+	ScannedPacks   int    `json:"scanned_packs"`
+	ScannedRecords int    `json:"scanned_records"`
+	KeptRecords    int    `json:"kept_records"`
+	DroppedRecords int    `json:"dropped_records"`
+	NewPacks       int    `json:"new_packs"`
+	OldBytes       int64  `json:"old_bytes"`
+	NewBytes       int64  `json:"new_bytes"`
 	TrashDir       string `json:"trash_dir,omitempty"`
 }
 
@@ -78,7 +79,11 @@ func compactUnlocked(vaultDir string, cfg model.Config, targetNS string, dedupCo
 	res.ScannedPacks = len(targetPacks)
 
 	// Deduplicate keeping the latest version per ref_id while preserving chronological order
-	latestByRef := make(map[string]model.Record)
+	type location struct {
+		file, ns, key string
+		block, item   int
+	}
+	latestByRef := make(map[string]location)
 	order := make([]string, 0, 1024)
 	seenOrder := make(map[string]bool)
 
@@ -87,7 +92,7 @@ func compactUnlocked(vaultDir string, cfg model.Config, targetNS string, dedupCo
 		if info, err := os.Stat(filepath.Join(packsDir, filepath.FromSlash(dp.PackFile))); err == nil {
 			res.OldBytes += info.Size()
 		}
-		err := reader.IterPack(dp.PackFile, func(_, _ int, rec model.Record) error {
+		err := reader.IterPack(dp.PackFile, func(block, item int, rec model.Record) error {
 			res.ScannedRecords++
 			ns := rec.Namespace
 			if ns == "" {
@@ -107,7 +112,11 @@ func compactUnlocked(vaultDir string, cfg model.Config, targetNS string, dedupCo
 				seenOrder[rec.RefID] = true
 				order = append(order, rec.RefID)
 			}
-			latestByRef[rec.RefID] = rec
+			loc := location{file: dp.PackFile, ns: ns, block: block, item: item}
+			if dedupContent && rec.Content != "" {
+				loc.key = fmt.Sprintf("%q/%q/%q/%s", ns, rec.SessionID, rec.Speakers, ComputeContentSHA256(rec.Content))
+			}
+			latestByRef[rec.RefID] = loc
 			return nil
 		})
 		if err != nil {
@@ -115,69 +124,47 @@ func compactUnlocked(vaultDir string, cfg model.Config, targetNS string, dedupCo
 		}
 	}
 
-	// Group surviving records by namespace (optionally deduplicating identical content copies keeping latest)
-	byNS := make(map[string][]model.Record)
+	// Keep locations, not decompressed bodies, while selecting survivors.
 	if dedupContent {
-		// Walk in reverse so the latest ref_id for each (ns, session, speakers, content_sha256) survives
-		seenContent := make(map[string]bool)
-		keepID := make(map[string]bool)
+		seen := make(map[string]bool)
 		for i := len(order) - 1; i >= 0; i-- {
 			id := order[i]
-			rec, ok := latestByRef[id]
-			if !ok {
+			key := latestByRef[id].key
+			if key == "" {
 				continue
 			}
-			sha := rec.ContentSHA256
-			if sha == "" && rec.Content != "" {
-				sha = ComputeContentSHA256(rec.Content)
+			if seen[key] {
+				delete(latestByRef, id)
 			}
-			if sha != "" {
-				cKey := fmt.Sprintf("%s|%s|%s|%s", rec.Namespace, rec.SessionID, strings.Join(rec.Speakers, ","), sha)
-				if seenContent[cKey] {
-					continue
-				}
-				seenContent[cKey] = true
-			}
-			keepID[id] = true
+			seen[key] = true
 		}
-		for _, id := range order {
-			if !keepID[id] {
-				continue
-			}
-			rec := latestByRef[id]
+	}
+	byNS := make(map[string][]string)
+	for _, id := range order {
+		if loc, ok := latestByRef[id]; ok {
+			byNS[loc.ns] = append(byNS[loc.ns], id)
 			res.KeptRecords++
-			ns := rec.Namespace
-			if ns == "" {
-				ns = inferRecordNS(rec.SourceType)
-				rec.Namespace = ns
-			}
-			byNS[ns] = append(byNS[ns], rec)
-		}
-	} else {
-		for _, id := range order {
-			rec, ok := latestByRef[id]
-			if !ok {
-				continue
-			}
-			res.KeptRecords++
-			ns := rec.Namespace
-			if ns == "" {
-				ns = inferRecordNS(rec.SourceType)
-				rec.Namespace = ns
-			}
-			byNS[ns] = append(byNS[ns], rec)
 		}
 	}
 	res.DroppedRecords = res.ScannedRecords - res.KeptRecords
 
-	// Move old packs safely to .cache/trash/compact-<ts>/ BEFORE writing new packs
-	trashDir := filepath.Join(vaultDir, ".cache", "trash", "compact-"+time.Now().Format("20060102-150405"))
-	if err := os.MkdirAll(trashDir, 0o755); err != nil {
+	// Build and verify the complete replacement outside the discovery tree.
+	trashRoot := filepath.Join(vaultDir, ".cache", "trash")
+	if err := os.MkdirAll(trashRoot, 0755); err != nil {
 		return CompactResult{}, err
 	}
-	res.TrashDir = trashDir
-
-	// Write new packs first into staging or directly (unique hash names), then move old ones to trash
+	stage, err := os.MkdirTemp(filepath.Dir(trashRoot), "compact-stage-")
+	if err != nil {
+		return CompactResult{}, err
+	}
+	defer os.RemoveAll(stage)
+	stagedPacks := filepath.Join(stage, "packs")
+	check, err := NewLocalReader(stage, 2)
+	if err != nil {
+		return CompactResult{}, err
+	}
+	defer check.Close()
+	var replacements []model.PackEntry
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
 	if err != nil {
 		return CompactResult{}, err
@@ -197,18 +184,7 @@ func compactUnlocked(vaultDir string, cfg model.Config, targetNS string, dedupCo
 		packMaxBytes = 8 * 1024 * 1024
 	}
 
-	// Move old packs to trash first so identical-content packs don't collide on filename
-	for _, dp := range targetPacks {
-		for _, rel := range []string{dp.PackFile, dp.BlocksFile} {
-			src := filepath.Join(packsDir, filepath.FromSlash(rel))
-			dst := filepath.Join(trashDir, filepath.FromSlash(rel))
-			_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-			if err := os.Rename(src, dst); err != nil {
-				return CompactResult{}, fmt.Errorf("move old pack %s to trash: %w", rel, err)
-			}
-		}
-	}
-
+	clock := newPackClock(discovered)
 	var nsKeys []string
 	for k := range byNS {
 		nsKeys = append(nsKeys, k)
@@ -217,7 +193,7 @@ func compactUnlocked(vaultDir string, cfg model.Config, targetNS string, dedupCo
 
 	for _, ns := range nsKeys {
 		nsRecs := byNS[ns]
-		nsDir := filepath.Join(packsDir, ns)
+		nsDir := filepath.Join(stagedPacks, ns)
 		if err := os.MkdirAll(nsDir, 0o755); err != nil {
 			return CompactResult{}, err
 		}
@@ -226,7 +202,17 @@ func compactUnlocked(vaultDir string, cfg model.Config, targetNS string, dedupCo
 			var chunk []model.Record
 			var rawBytes int64
 			for idx < len(nsRecs) {
-				b, err := json.Marshal(nsRecs[idx])
+				id := nsRecs[idx]
+				loc := latestByRef[id]
+				rec, err := reader.ReadItem(loc.file, loc.block, loc.item)
+				if err != nil {
+					return CompactResult{}, err
+				}
+				if rec.RefID != id {
+					return CompactResult{}, fmt.Errorf("compact: source changed for %s", id)
+				}
+				rec.Namespace = ns
+				b, err := json.Marshal(rec)
 				if err != nil {
 					return CompactResult{}, err
 				}
@@ -234,16 +220,62 @@ func compactUnlocked(vaultDir string, cfg model.Config, targetNS string, dedupCo
 				if len(chunk) > 0 && rawBytes+ll > int64(packMaxBytes) {
 					break
 				}
-				chunk = append(chunk, nsRecs[idx])
+				chunk = append(chunk, rec)
 				rawBytes += ll
 				idx++
 			}
-			entry, err := writeOnePack(nsDir, ns, enc, chunk, blockMaxBytes, blockMaxItems)
+			entry, err := clock.writeOnePack(nsDir, ns, enc, chunk, blockMaxBytes, blockMaxItems)
 			if err != nil {
 				return CompactResult{}, err
 			}
+			n := 0
+			err = check.IterPack(entry.PackFile, func(_, _ int, got model.Record) error {
+				if n >= len(chunk) || got.RefID != chunk[n].RefID || got.Content != chunk[n].Content {
+					return fmt.Errorf("record mismatch at %d", n)
+				}
+				n++
+				return nil
+			})
+			if err != nil {
+				return CompactResult{}, fmt.Errorf("verify %s: %w", entry.PackFile, err)
+			}
+			if n != len(chunk) {
+				return CompactResult{}, fmt.Errorf("verify %s: expected %d records, got %d", entry.PackFile, len(chunk), n)
+			}
+			replacements = append(replacements, entry)
 			res.NewPacks++
 			res.NewBytes += entry.PackBytes
+		}
+	}
+
+	// Publish offsets before data. Even after an interrupted publish, all
+	// original pairs remain available until every replacement is visible.
+	trashDir, err := os.MkdirTemp(trashRoot, "compact-"+time.Now().Format("20060102-150405")+"-")
+	if err != nil {
+		return CompactResult{}, err
+	}
+	res.TrashDir = trashDir
+	for _, entry := range replacements {
+		for _, rel := range []string{entry.BlocksFile, entry.PackFile} {
+			dst := filepath.Join(packsDir, rel)
+			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+				return CompactResult{}, err
+			}
+			if err := os.Rename(filepath.Join(stagedPacks, rel), dst); err != nil {
+				return CompactResult{}, fmt.Errorf("publish %s: %w", rel, err)
+			}
+		}
+	}
+	for _, dp := range targetPacks {
+		for _, rel := range []string{dp.PackFile, dp.BlocksFile} {
+			src := filepath.Join(packsDir, filepath.FromSlash(rel))
+			dst := filepath.Join(trashDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+				return CompactResult{}, err
+			}
+			if err := os.Rename(src, dst); err != nil {
+				return CompactResult{}, fmt.Errorf("move old pack %s to trash: %w", rel, err)
+			}
 		}
 	}
 
@@ -405,24 +437,20 @@ func Doctor(vaultDir string) (DoctorReport, error) {
 
 // Export writes all live (non-tombstoned, latest per ref_id) records as standard JSONL.
 func Export(vaultDir, targetNS string, isDeleted IsDeletedFn, out io.Writer) (int, error) {
-	recs, err := collectLiveRecords(vaultDir, targetNS, isDeleted)
-	if err != nil {
-		return 0, err
-	}
 	w := bufio.NewWriter(out)
-	for _, rec := range recs {
-		b, err := json.Marshal(rec)
-		if err != nil {
-			return 0, err
+	enc := json.NewEncoder(w)
+	count := 0
+	err := visitLiveRecords(vaultDir, targetNS, isDeleted, func(rec model.Record) error {
+		if err := enc.Encode(rec); err != nil {
+			return err
 		}
-		if _, err := w.Write(b); err != nil {
-			return 0, err
-		}
-		if err := w.WriteByte('\n'); err != nil {
-			return 0, err
-		}
+		count++
+		return nil
+	})
+	if err != nil {
+		return count, err
 	}
-	return len(recs), w.Flush()
+	return count, w.Flush()
 }
 
 // Grep streams & decompresses packs + hot files directly (bypassing FTS5) for 100% lossless regex verification.
@@ -434,38 +462,45 @@ func Grep(vaultDir, pattern, targetNS string, caseInsensitive bool, isDeleted Is
 	if err != nil {
 		return nil, fmt.Errorf("invalid regex %q: %w", pattern, err)
 	}
-	recs, err := collectLiveRecords(vaultDir, targetNS, isDeleted)
-	if err != nil {
-		return nil, err
-	}
+	stop := errors.New("grep limit reached")
 	var matched []model.Record
-	for _, rec := range recs {
+	err = visitLiveRecords(vaultDir, targetNS, isDeleted, func(rec model.Record) error {
 		if re.MatchString(rec.Content) || re.MatchString(rec.Summary) || re.MatchString(rec.SourcePath) {
 			matched = append(matched, rec)
 			if limit > 0 && len(matched) >= limit {
-				break
+				return stop
 			}
 		}
+		return nil
+	})
+	if err != nil && err != stop {
+		return nil, err
 	}
 	return matched, nil
 }
 
-func collectLiveRecords(vaultDir, targetNS string, isDeleted IsDeletedFn) ([]model.Record, error) {
+// visitLiveRecords resolves replacements before streaming the chosen bodies.
+func visitLiveRecords(vaultDir, targetNS string, isDeleted IsDeletedFn, visit func(model.Record) error) error {
 	discovered, err := DiscoverPacks(vaultDir)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	reader, err := NewLocalReader(vaultDir, 16)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer reader.Close()
 
-	latest := make(map[string]model.Record)
+	type location struct {
+		file, ns    string
+		block, item int
+		hot         *model.Record
+	}
+	latest := make(map[string]location)
 	var order []string
 	seen := make(map[string]bool)
 
-	addRec := func(rec model.Record, fallbackNS string) {
+	addRec := func(rec model.Record, fallbackNS string, loc location) {
 		ns := rec.Namespace
 		if ns == "" {
 			if fallbackNS != "" && fallbackNS != "default" {
@@ -486,18 +521,19 @@ func collectLiveRecords(vaultDir, targetNS string, isDeleted IsDeletedFn) ([]mod
 			seen[rec.RefID] = true
 			order = append(order, rec.RefID)
 		}
-		latest[rec.RefID] = rec
+		loc.ns = ns
+		latest[rec.RefID] = loc
 	}
 
 	for _, dp := range discovered {
 		if targetNS != "" && dp.Namespace != targetNS && dp.Namespace != "default" {
 			continue
 		}
-		if err := reader.IterPack(dp.PackFile, func(_, _ int, rec model.Record) error {
-			addRec(rec, dp.Namespace)
+		if err := reader.IterPack(dp.PackFile, func(block, item int, rec model.Record) error {
+			addRec(rec, dp.Namespace, location{file: dp.PackFile, block: block, item: item})
 			return nil
 		}); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
@@ -513,19 +549,35 @@ func collectLiveRecords(vaultDir, targetNS string, isDeleted IsDeletedFn) ([]mod
 		for _, name := range names {
 			recs, err := ReadHotFile(filepath.Join(hotDir, name))
 			if err != nil {
-				return nil, err
+				return err
 			}
 			for _, rec := range recs {
-				addRec(rec, "")
+				addRec(rec, "", location{hot: &rec})
 			}
 		}
 	}
 
-	out := make([]model.Record, 0, len(latest))
 	for _, id := range order {
-		if rec, ok := latest[id]; ok {
-			out = append(out, rec)
+		loc, ok := latest[id]
+		if !ok {
+			continue
+		}
+		var rec model.Record
+		if loc.hot != nil {
+			rec = *loc.hot
+		} else {
+			rec, err = reader.ReadItem(loc.file, loc.block, loc.item)
+			if err != nil {
+				return err
+			}
+			if rec.RefID != id {
+				return fmt.Errorf("source changed for %s", id)
+			}
+		}
+		rec.Namespace = loc.ns
+		if err := visit(rec); err != nil {
+			return err
 		}
 	}
-	return out, nil
+	return nil
 }

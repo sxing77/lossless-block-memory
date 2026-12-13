@@ -1,21 +1,22 @@
-﻿package cli
+package cli
 
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/lossless-block-memory/lbm/internal/index"
+	"github.com/lossless-block-memory/lbm/internal/model"
+	"github.com/lossless-block-memory/lbm/internal/pack"
+	"github.com/lossless-block-memory/lbm/internal/vault"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
-	"github.com/lossless-block-memory/lbm/internal/index"
-	"github.com/lossless-block-memory/lbm/internal/model"
-	"github.com/lossless-block-memory/lbm/internal/pack"
-	"github.com/lossless-block-memory/lbm/internal/vault"
+	"unicode/utf8"
 )
 
 // ---------- 4. ingest ----------
@@ -158,8 +159,13 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 				return fmt.Errorf("jsonl line %d: %w", lineNo, err)
 			}
 			rec.Content = cleaned
+			rec.ContentSHA256 = "" // Recompute after redaction. Empty placeholders must stay distinct.
 			if rec.RefID == "" {
-				rec.RefID = fmt.Sprintf("c_%s_%06d", time.Now().Format("20060102"), lineNo)
+				var id [16]byte
+				if _, err := rand.Read(id[:]); err != nil {
+					return err
+				}
+				rec.RefID = fmt.Sprintf("c_%x", id)
 			}
 			if rec.TS == 0 {
 				rec.TS = ts
@@ -257,10 +263,14 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 			if sid == "" {
 				sid = relPath
 			}
+			// A document revision has its own neighbor range. Stable per-chunk
+			// references make replay idempotent without removing earlier revisions.
+			revision := pack.ComputeContentSHA256(fmt.Sprintf("%q/%q/%q/%q/%d/%s", sid, relPath, nsFlag, sourceType, chunkBytes, pack.ComputeContentSHA256(cleaned)))
+			sid += "@" + revision[:24]
 			chunks := splitTextChunks(cleaned, chunkBytes)
 			for idx, ch := range chunks {
 				recs = append(recs, model.Record{
-					RefID:         genRefID("c"),
+					RefID:         fmt.Sprintf("c_%s_%06d", revision[:32], idx+1),
 					TS:            ts,
 					SourceType:    sourceType,
 					SourcePath:    relPath,
@@ -401,31 +411,42 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 		return nil
 	}
 
-	if _, err := pack.AppendHot(v.RootDir, v.Config.DeviceID, toWrite); err != nil {
-		return err
-	}
-	if oldRefs := splitCSV(supersedesRefs); len(oldRefs) > 0 {
-		var tb []vault.TombstoneEvent
-		now := model.NowUnix()
-		for _, oldID := range oldRefs {
-			tb = append(tb, vault.TombstoneEvent{
-				TS:     now,
-				Op:     "forget",
-				RefID:  oldID,
-				Reason: "superseded by " + toWrite[0].RefID,
-			})
+	var sealRes pack.SealResult
+	var syncStats index.RebuildStats
+	if len(toWrite) == 1 && !forceSeal && supersedesRefs == "" && replacedCount == 0 {
+		sealRes, syncStats, err = index.AppendSingle(v, toWrite[0])
+		if err != nil {
+			return err
 		}
-		_ = vault.AppendTombstones(v, tb)
-	}
-	sealRes, err := pack.Seal(v.RootDir, v.Config, forceSeal)
-	if err != nil {
-		return err
-	}
-	syncStats, err := index.Rebuild(v)
-	if err != nil {
-		return err
-	}
+	} else {
+		if _, err := pack.AppendHot(v.RootDir, v.Config.DeviceID, toWrite); err != nil {
+			return err
+		}
+		if oldRefs := splitCSV(supersedesRefs); len(oldRefs) > 0 {
+			var tb []vault.TombstoneEvent
+			now := model.NowUnix()
+			for _, oldID := range oldRefs {
+				tb = append(tb, vault.TombstoneEvent{
+					TS:     now,
+					Op:     "forget",
+					RefID:  oldID,
+					Reason: "superseded by " + toWrite[0].RefID,
+				})
+			}
+			if err := vault.AppendTombstones(v, tb); err != nil {
+				return err
+			}
+		}
+		sealRes, err = pack.Seal(v.RootDir, v.Config, forceSeal)
+		if err != nil {
+			return err
+		}
+		syncStats, err = index.Rebuild(v)
+		if err != nil {
+			return err
+		}
 
+	}
 	if cf.asJSON {
 		return writeJSON(stdout, map[string]any{
 			"ingested":         len(toWrite),
@@ -492,6 +513,22 @@ func splitTextChunks(text string, maxBytes int) []textChunk {
 			cur = nil
 			curBytes = 0
 			startLine = lineNo
+		}
+		for len(line) > maxBytes {
+			cut := maxBytes
+			for cut > 0 && !utf8.RuneStart(line[cut]) {
+				cut--
+			}
+			// A single rune may require more bytes than the requested limit.
+			if cut == 0 {
+				_, cut = utf8.DecodeRuneInString(line)
+			}
+			chunks = append(chunks, textChunk{lineNo, lineNo, line[:cut]})
+			line = line[cut:]
+		}
+		if line == "" && len(lines[i]) > maxBytes {
+			startLine = lineNo + 1
+			continue
 		}
 		cur = append(cur, line)
 		curBytes += len(line) + 1
@@ -561,11 +598,7 @@ func cmdStash(args []string, stdin io.Reader, stdout io.Writer) error {
 		Summary:       summary,
 		Content:       text,
 	}
-	if _, err := pack.AppendHot(v.RootDir, v.Config.DeviceID, []model.Record{rec}); err != nil {
-		return err
-	}
-	_, _ = pack.Seal(v.RootDir, v.Config, false)
-	if _, err := index.Rebuild(v); err != nil {
+	if _, _, err := index.AppendSingle(v, rec); err != nil {
 		return err
 	}
 
@@ -594,4 +627,3 @@ func cmdStash(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 	return nil
 }
-

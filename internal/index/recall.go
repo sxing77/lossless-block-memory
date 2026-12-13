@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,7 +17,10 @@ import (
 	"github.com/lossless-block-memory/lbm/internal/vault"
 )
 
+var errStaleIndex = errors.New("index does not match stored record")
+
 type chunkRow struct {
+	ContentSHA256 string
 	RefID         string
 	Kind          string
 	PackFile      string
@@ -90,11 +94,11 @@ func isMissingStoreErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if os.IsNotExist(err) {
+	if errors.Is(err, errStaleIndex) || os.IsNotExist(err) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "no such file") || strings.Contains(msg, "cannot find the file") || strings.Contains(msg, "item_idx")
+	return strings.Contains(msg, "no such file") || strings.Contains(msg, "cannot find the file") || strings.Contains(msg, "item_idx") || strings.Contains(msg, "item index")
 }
 
 func recallOnce(v *vault.Vault, refIDs []string, around int, attachLookups bool) (RecallResult, error) {
@@ -276,11 +280,11 @@ func getChunkRow(db *sql.DB, refID string) (chunkRow, error) {
 	err := db.QueryRow(`
 SELECT ref_id, kind, pack_file, block_idx, item_idx, ts, source_type, source_path,
        locator, extract_method, extract_conf, status, fail_reason, session_id, seq,
-       speakers, tags, summary
+       speakers, tags, summary, COALESCE(content_sha256,'')
 FROM chunks WHERE ref_id = ?`, refID).Scan(
 		&r.RefID, &r.Kind, &r.PackFile, &r.BlockIdx, &r.ItemIdx, &r.TS,
 		&r.SourceType, &r.SourcePath, &r.Locator, &r.ExtractMethod, &r.ExtractConf,
-		&r.Status, &r.FailReason, &r.SessionID, &r.Seq, &r.Speakers, &r.Tags, &r.Summary,
+		&r.Status, &r.FailReason, &r.SessionID, &r.Seq, &r.Speakers, &r.Tags, &r.Summary, &r.ContentSHA256,
 	)
 	return r, err
 }
@@ -289,7 +293,7 @@ func getNeighborRows(db *sql.DB, sessionID string, minSeq, maxSeq int) ([]chunkR
 	rows, err := db.Query(`
 SELECT ref_id, kind, pack_file, block_idx, item_idx, ts, source_type, source_path,
        locator, extract_method, extract_conf, status, fail_reason, session_id, seq,
-       speakers, tags, summary
+       speakers, tags, summary, COALESCE(content_sha256,'')
 FROM chunks
 WHERE session_id = ? AND seq BETWEEN ? AND ? AND kind IN ('pack','hot')
 ORDER BY seq ASC`, sessionID, minSeq, maxSeq)
@@ -304,7 +308,7 @@ ORDER BY seq ASC`, sessionID, minSeq, maxSeq)
 		if err := rows.Scan(
 			&r.RefID, &r.Kind, &r.PackFile, &r.BlockIdx, &r.ItemIdx, &r.TS,
 			&r.SourceType, &r.SourcePath, &r.Locator, &r.ExtractMethod, &r.ExtractConf,
-			&r.Status, &r.FailReason, &r.SessionID, &r.Seq, &r.Speakers, &r.Tags, &r.Summary,
+			&r.Status, &r.FailReason, &r.SessionID, &r.Seq, &r.Speakers, &r.Tags, &r.Summary, &r.ContentSHA256,
 		); err != nil {
 			return nil, err
 		}
@@ -341,6 +345,18 @@ func materializeRow(v *vault.Vault, reader *pack.Reader, row chunkRow, isTarget 
 		rec, err := reader.ReadItem(row.PackFile, row.BlockIdx, row.ItemIdx)
 		if err != nil {
 			return RecalledItem{}, err
+		}
+		if rec.RefID != row.RefID {
+			return RecalledItem{}, fmt.Errorf("%w: expected %q, read %q", errStaleIndex, row.RefID, rec.RefID)
+		}
+		if row.ContentSHA256 != "" || rec.ContentSHA256 != "" {
+			actual := pack.ComputeContentSHA256(rec.Content)
+			if rec.ContentSHA256 != "" && rec.ContentSHA256 != actual {
+				return RecalledItem{}, fmt.Errorf("content checksum mismatch for %q", row.RefID)
+			}
+			if row.ContentSHA256 != "" && row.ContentSHA256 != actual {
+				return RecalledItem{}, fmt.Errorf("%w: checksum changed for %q", errStaleIndex, row.RefID)
+			}
 		}
 		base.Content = rec.Content
 		if rec.Status == "unreadable" && base.Content == "" {
