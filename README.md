@@ -1,5 +1,7 @@
 # Lossless Block Memory (`lbm`)
 
+0.6.0-rc.2 的项目简报、决策状态、长笔记格式和 0.5.1 混用限制见[项目上下文与小葫芦接入说明](docs/project-context.md)。
+
 > **跨工具、纯文件、零依赖的智能体无损外挂记忆与工作台引擎**（Go 单文件 ~8.5 MB，Windows / macOS / Linux 三端通用）。
 >
 > 解决多智能体（Antigravity / Codex / Claude Code / OpenCode 等）在长周期任务与海量资料场景下的 **上下文爆炸、设定遗忘、跨工具断片、多机同步冲突** 四大痛点。
@@ -13,7 +15,7 @@
 * **四层通用原语，防遗忘防膨胀**：
   * **置顶铁律（`pins/`）**：纯 Markdown，支持 `always`（每次必带 + Token 预算保护）与 `lookup`（千条大术语表/实体表不占窗口，`recall` 时自动匹配附带）及 `supersedes` 规则迭代；
   * **追加账本（`ledger/`）**：按设备分片的追加式 JSONL（Git 合并 0 冲突），支持任务队列、`depends_on` 依赖调度与跨工具断点接力；
-  * **本地派生索引（`.cache/index.sqlite`）**：放入 `.gitignore`，含中英混合 CJK 分词与 **自动脏检查（Auto-Refresh）**——其他电脑同步来新文件时自动毫秒刷新；
+  * **本地派生索引**使用 `.cache/index-v2.sqlite`，与旧版的 `.cache/index.sqlite` 隔离。缓存目录不纳入 Git，同步后可用 `lbm sync` 重建。
   * **无损分块冷存（`packs/`）与资产（`assets/`）**：不可变 `.zstpack` + `.blocks.bin` 毫秒 `pread` 解压、`--link-only` 外链原件零重复拷贝、`unreadable` 防静默漏件、`lbm verify` 纯代码秒抓幻觉引用。
 * **多智能体原生无感拦截**：内置 **Antigravity、Codex CLI、Claude Code、OpenCode** 生命周期 Hook/Plugin 适配器（开场自动注入铁律、每轮 2 ms 自动预搜召回、大命令输出超 4 KB 自动无损卸载、回合结束自动脱敏增量归档）。
 

@@ -10,12 +10,13 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lossless-block-memory/lbm/internal/guard"
 	"github.com/lossless-block-memory/lbm/internal/vault"
 )
 
-const Version = "0.5.1"
+const Version = "0.6.0-rc.2"
 
 // Run dispatches CLI arguments and returns a process exit code.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -112,8 +113,8 @@ Usage:
   lbm <command> [flags] [args]
 
 Core Daily Commands:
-  brief          Session start summary: pinned specs, Active Notes TOC, progress & Memory Map
-  search         Millisecond federated search (authority + recency + utility + exact-phrase + aliases)
+  brief          [--project LABEL] Session start summary: pinned specs, Active Notes TOC, progress & Memory Map
+  search         [--project LABEL] [--history] Federated search (authority + recency + utility + exact-phrase + aliases)
   recall         Lossless decompression by ref_id (--around N, --lines 10-30, --match "<kw>" --context 3)
   ingest         Idempotent import of notes/files/JSONL/assets (--ns, --replace, --supersedes, --seal)
   digest         Package undigested chats + highlight frequently recalled chats for promotion into notes
@@ -193,6 +194,9 @@ func splitCSV(s string) []string {
 }
 
 func checkSecretGuard(text string, allowSecret, redact bool) (string, error) {
+	if !utf8.ValidString(text) {
+		return "", fmt.Errorf("invalid UTF-8 input: convert to UTF-8 before writing")
+	}
 	findings := guard.Scan(text)
 	if len(findings) == 0 {
 		return text, nil

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/lossless-block-memory/lbm/internal/model"
@@ -211,6 +212,11 @@ func AppendHotLocked(vaultDir, deviceID string, records []model.Record) (string,
 	byNS := make(map[string][]model.Record)
 	var nsOrder []string
 	for _, rec := range records {
+		// encoding/json replaces invalid byte sequences. Reject before hashing
+		// and before writing any part of this batch.
+		if !utf8.ValidString(rec.Content) {
+			return "", 0, fmt.Errorf("record %q has invalid UTF-8 content", rec.RefID)
+		}
 		ns := rec.Namespace
 		if ns == "" {
 			ns = inferRecordNS(rec.SourceType)

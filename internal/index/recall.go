@@ -370,6 +370,10 @@ func materializeRow(v *vault.Vault, reader *pack.Reader, row chunkRow, isTarget 
 		if err != nil {
 			return RecalledItem{}, err
 		}
+		var event model.LedgerEvent
+		if err := json.Unmarshal([]byte(line), &event); err != nil || event.ID != row.RefID {
+			return RecalledItem{}, fmt.Errorf("%w: ledger ref %s", errStaleIndex, row.RefID)
+		}
 		base.Content = line
 		return base, nil
 

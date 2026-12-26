@@ -1,4 +1,4 @@
-﻿package cli
+package cli
 
 import (
 	"bufio"
@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
-	"os"
-	"strings"
 	"github.com/lossless-block-memory/lbm/internal/index"
 	"github.com/lossless-block-memory/lbm/internal/model"
 	"github.com/lossless-block-memory/lbm/internal/vault"
+	"io"
+	"os"
+	"strings"
+	"time"
+	"unicode/utf8"
 )
 
 // ---------- 9. ledger ----------
@@ -99,6 +101,9 @@ func cmdLedger(args []string, stdin io.Reader, stdout io.Writer) error {
 			if len(line) == 0 {
 				continue
 			}
+			if !utf8.Valid(line) {
+				return fmt.Errorf("invalid UTF-8 in ledger import")
+			}
 			var ev model.LedgerEvent
 			if err := json.Unmarshal(line, &ev); err != nil {
 				return err
@@ -120,7 +125,9 @@ func cmdLedger(args []string, stdin io.Reader, stdout io.Writer) error {
 		if err := vault.AppendLedgerBatch(v, batch); err != nil {
 			return err
 		}
-		_, _ = index.Rebuild(v)
+		if _, err := index.Rebuild(v); err != nil {
+			return fmt.Errorf("import saved but indexing failed: %w", err)
+		}
 		fmt.Fprintf(stdout, "Imported %d ledger event(s)\n", len(batch))
 		return nil
 
@@ -233,12 +240,25 @@ func cmdLedger(args []string, stdin io.Reader, stdout io.Writer) error {
 	case "decision":
 		fs := flag.NewFlagSet("ledger decision", flag.ContinueOnError)
 		var cf commonFlags
-		var agent, supersedes, note string
+		var agent, supersedes, note, expires, refs string
+		var d model.LedgerEvent
+		fs.StringVar(&d.Project, "project", "", "Exact project label")
+		fs.StringVar(&d.Source, "source", "unknown", "user | ai | summary | unknown")
+		fs.StringVar(&d.Category, "category", "decision", "decision | preference | status")
+		fs.StringVar(&d.Topic, "topic", "", "Exclusive decision key within project/category")
+		fs.BoolVar(&d.Confirmed, "confirmed", false, "Explicitly attested user confirmation")
+		fs.StringVar(&d.Revoke, "revoke", "", "Revoke an event by ID")
+		fs.StringVar(&d.Conflicts, "conflicts", "", "Explicit opposing event ID")
+		fs.StringVar(&expires, "expires", "", "RFC3339 expiration")
+		fs.StringVar(&refs, "refs", "", "Comma-separated evidence refs")
 		bindCommonFlags(fs, &cf)
 		fs.StringVar(&agent, "agent", "", "Agent/user name")
 		fs.StringVar(&supersedes, "supersedes", "", "Older decision event ID being superseded")
 		fs.StringVar(&note, "note", "", "Additional detail")
 		if err := parseFlagsFlexible(fs, rest); err != nil {
+			return err
+		}
+		if err := checkProjectFlag(fs); err != nil {
 			return err
 		}
 		sumText := strings.Join(fs.Args(), " ")
@@ -249,17 +269,38 @@ func cmdLedger(args []string, stdin io.Reader, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		ev, err := vault.AppendLedgerEvent(v, model.LedgerEvent{
-			Kind:       "decision",
-			Agent:      agent,
-			Summary:    sumText,
-			Note:       note,
-			Supersedes: supersedes,
+		d.Kind = "decision"
+		d.Agent, d.Summary, d.Note, d.Supersedes = agent, sumText, note, supersedes
+		d.RefIDs = splitCSV(refs)
+		if expires != "" {
+			t, err := time.Parse(time.RFC3339, expires)
+			if err != nil || t.Unix() <= 0 {
+				return fmt.Errorf("invalid RFC3339 expiry")
+			}
+			d.ExpiresAt = t.Unix()
+		}
+		var ev model.LedgerEvent
+		err = vault.WithLock(v.RootDir, 15*time.Second, func() error {
+			rows, err := vault.LoadAllLedgerEvents(v)
+			if err != nil {
+				return err
+			}
+			states := vault.Decisions(rows, model.NowUnix())
+			if d.Supersedes != "" && d.Topic == "" {
+				d.Topic = states[d.Supersedes].Topic
+			}
+			if err = vault.ValidateDecision(d, states); err != nil {
+				return err
+			}
+			ev, err = vault.AppendLedgerEvent(v, d)
+			return err
 		})
 		if err != nil {
 			return err
 		}
-		_, _ = index.Rebuild(v)
+		if _, err = index.Rebuild(v); err != nil {
+			return fmt.Errorf("saved %s but indexing failed: %w", ev.ID, err)
+		}
 		if cf.asJSON {
 			return writeJSON(stdout, ev)
 		}
@@ -293,7 +334,6 @@ func cmdLedger(args []string, stdin io.Reader, stdout io.Writer) error {
 		return fmt.Errorf("unknown ledger subcommand %q", sub)
 	}
 }
-
 
 // ---------- 11. verify ----------
 

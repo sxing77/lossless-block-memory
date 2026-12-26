@@ -17,9 +17,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const IndexDBName = "index.sqlite"
+// Do not expose lifecycle rows to older clients through their search cache.
+const IndexDBName = "index-v2.sqlite"
 
-// DBPath returns the path to .cache/index.sqlite inside a vault.
+// DBPath returns the path to .cache/index-v2.sqlite inside a vault.
 func DBPath(v *VaultAlias) string {
 	return filepath.Join(v.RootDir, ".cache", IndexDBName)
 }
@@ -120,7 +121,59 @@ type RebuildStats struct {
 	DurationMs  int64
 }
 
-// Rebuild reconstructs .cache/index.sqlite cleanly under a cross-process vault lock.
+// Seed recall counters once. Only counters are portable across versions,
+// never FTS rows or record offsets. The legacy cache may be absent.
+func seedLegacyStats(v *vault.Vault, tx *sql.Tx) error {
+	var initialized int
+	if err := tx.QueryRow("SELECT count(*) FROM meta_kv WHERE k='last_sync'").Scan(&initialized); err != nil || initialized != 0 {
+		return err
+	}
+	stmt, err := tx.Prepare("INSERT OR IGNORE INTO access_stats(ref_id,recall_count,last_recalled_ts) VALUES(?,?,?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	return visitLegacyStats(v, func(id string, n, ts int64) error {
+		_, err := stmt.Exec(id, n, ts)
+		return err
+	})
+}
+
+func visitLegacyStats(v *vault.Vault, visit func(string, int64, int64) error) error {
+	path := filepath.Join(v.RootDir, ".cache", "index.sqlite")
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	legacy, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return err
+	}
+	defer legacy.Close()
+	var tables int
+	if err := legacy.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='access_stats'").Scan(&tables); err != nil || tables == 0 {
+		return err
+	}
+	rows, err := legacy.Query("SELECT ref_id,recall_count,last_recalled_ts FROM access_stats WHERE recall_count>0")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var n, ts int64
+		if err := rows.Scan(&id, &n, &ts); err != nil {
+			return err
+		}
+		if err := visit(id, n, ts); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// Rebuild reconstructs .cache/index-v2.sqlite cleanly under a cross-process vault lock.
 func Rebuild(v *vault.Vault) (RebuildStats, error) {
 	var stats RebuildStats
 	err := vault.WithLock(v.RootDir, 15*time.Second, func() error {
@@ -151,6 +204,9 @@ func rebuildUnlocked(v *vault.Vault) (RebuildStats, error) {
 	}
 	defer tx.Rollback()
 
+	if err := seedLegacyStats(v, tx); err != nil {
+		return RebuildStats{}, fmt.Errorf("read legacy recall statistics: %w", err)
+	}
 	if _, err := tx.Exec(`DELETE FROM chunks; DELETE FROM chunks_fts;`); err != nil {
 		return RebuildStats{}, err
 	}
@@ -448,7 +504,7 @@ func truncatePreview(s string, maxRunes int) string {
 	return string(runes[:maxRunes]) + "..."
 }
 
-// EnsureIndex opens index.sqlite, automatically rebuilding if missing OR if any source file
+// EnsureIndex opens the versioned index, automatically rebuilding if missing OR if any source file
 // (pins/, hot/, ledger/, packs/, assets/sidecars/) was modified more recently than index.sqlite
 // (e.g., synced from another computer via cloud drive or git pull).
 func EnsureIndex(v *vault.Vault) (*sql.DB, error) {
@@ -460,10 +516,27 @@ func EnsureIndex(v *vault.Vault) (*sql.DB, error) {
 		}
 		return Open(v)
 	}
-	if err == nil && isVaultNewerThan(v.RootDir, info.ModTime()) {
-		if _, err := Rebuild(v); err != nil {
+	if err != nil {
+		return nil, err
+	}
+	if !isVaultNewerThan(v.RootDir, info.ModTime()) {
+		db, err := Open(v)
+		if err != nil {
 			return nil, err
 		}
+		var ready int
+		err = db.QueryRow("SELECT count(*) FROM meta_kv WHERE k='last_sync'").Scan(&ready)
+		if err == nil && ready > 0 {
+			return db, nil
+		}
+		db.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := Rebuild(v); err != nil {
+		return nil, err
 	}
 	return Open(v)
 }
@@ -510,6 +583,16 @@ func AppendHotRecords(v *vault.Vault, hotRelFile string, startItemIdx int, recs 
 func appendHotRecordsUnlocked(v *vault.Vault, hotRelFile string, startItemIdx int, recs []model.Record) error {
 	db, err := Open(v)
 	if err != nil {
+		return err
+	}
+	var ready int
+	if err := db.QueryRow("SELECT count(*) FROM meta_kv WHERE k='last_sync'").Scan(&ready); err != nil {
+		db.Close()
+		return err
+	}
+	if ready == 0 {
+		db.Close()
+		_, err := rebuildUnlocked(v)
 		return err
 	}
 	defer db.Close()
@@ -760,7 +843,7 @@ type HotChatCandidate struct {
 }
 
 // RecordRecallHits increments local access utility counts for explicitly recalled target ref_ids.
-// Stored in derived .cache/index.sqlite (survives Rebuild, zero Git sync pollution).
+// Stored in derived .cache/index-v2.sqlite (survives Rebuild, zero Git sync pollution).
 func RecordRecallHits(v *vault.Vault, refIDs []string) {
 	if v == nil || len(refIDs) == 0 {
 		return
@@ -800,31 +883,36 @@ ON CONFLICT(ref_id) DO UPDATE SET
 	_ = tx.Commit()
 }
 
-// LoadRecallCounts returns a map of ref_id -> recall_count from local access_stats.
-func LoadRecallCounts(v *vault.Vault) map[string]int {
+// LoadRecallCounts protects items read by either client from --prune-stash.
+// Legacy counts may already be seeded, so use max rather than adding them.
+func LoadRecallCounts(v *vault.Vault) (map[string]int, error) {
 	out := make(map[string]int)
-	if v == nil {
-		return out
-	}
-	db, err := Open(v)
+	db, err := EnsureIndex(v)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer db.Close()
-
-	rows, err := db.Query(`SELECT ref_id, recall_count FROM access_stats WHERE recall_count > 0`)
+	rows, err := db.Query("SELECT ref_id,recall_count FROM access_stats WHERE recall_count>0")
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id string
-		var cnt int
-		if err := rows.Scan(&id, &cnt); err == nil {
-			out[id] = cnt
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return nil, err
 		}
+		out[id] = count
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	err = visitLegacyStats(v, func(id string, n, _ int64) error {
+		out[id] = max(out[id], int(n))
+		return nil
+	})
+	return out, err
 }
 
 // ListNotesTOC returns a compact resident table-of-contents of active notes/decisions

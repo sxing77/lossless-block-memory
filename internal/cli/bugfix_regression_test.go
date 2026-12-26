@@ -84,7 +84,7 @@ func TestBugfix_IdempotentIngestReplaceAndFTSDedup(t *testing.T) {
 
 	// Force full Rebuild via `lbm sync` and directly verify SQLite row counts: chunks == chunks_fts == 200!
 	mustRunLBM(t, "", "sync", "--vault", projDir)
-	dbPath := filepath.Join(projDir, ".lbm", ".cache", "index.sqlite")
+	dbPath := filepath.Join(projDir, ".lbm", ".cache", index.IndexDBName)
 	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath))
 	if err != nil {
 		t.Fatal(err)

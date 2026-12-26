@@ -35,54 +35,20 @@ func NewEventID(prefix string) string {
 	return fmt.Sprintf("%s_%d_%s", prefix, time.Now().UnixNano()/1e6, hex.EncodeToString(b[:]))
 }
 
-// AppendLedgerEvent appends one immutable event to the sharded ledger JSONL file.
-func AppendLedgerEvent(v *Vault, ev model.LedgerEvent) (model.LedgerEvent, error) {
-	if err := os.MkdirAll(filepath.Join(v.RootDir, "ledger"), 0o755); err != nil {
-		return model.LedgerEvent{}, err
-	}
-	if ev.TS == 0 {
-		ev.TS = model.NowUnix()
-	}
-	if ev.ID == "" {
-		ev.ID = NewEventID("ev")
-	}
-	path := LedgerFilePath(v, ev.TS)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return model.LedgerEvent{}, err
-	}
-	defer f.Close()
+// 0.5 clients interpret every decision as authoritative. Keep lifecycle
+// records out of their *.jsonl scan, including mixed ledger imports.
+const decisionSuffix = ".decisions"
 
-	line, err := json.Marshal(ev)
-	if err != nil {
-		return model.LedgerEvent{}, err
-	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		return model.LedgerEvent{}, err
-	}
-	return ev, nil
-}
-
-// AppendLedgerBatch appends multiple events atomically in one buffered write.
-func AppendLedgerBatch(v *Vault, events []model.LedgerEvent) error {
+func appendEvents(v *Vault, events []model.LedgerEvent) error {
 	if len(events) == 0 {
 		return nil
-	}
-	if err := os.MkdirAll(filepath.Join(v.RootDir, "ledger"), 0o755); err != nil {
-		return err
 	}
 	ts := events[0].TS
 	if ts == 0 {
 		ts = model.NowUnix()
 	}
 	path := LedgerFilePath(v, ts)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	w := bufio.NewWriter(f)
+	var regular, decisions bytes.Buffer
 	for _, ev := range events {
 		if ev.TS == 0 {
 			ev.TS = ts
@@ -94,14 +60,59 @@ func AppendLedgerBatch(v *Vault, events []model.LedgerEvent) error {
 		if err != nil {
 			return err
 		}
-		if _, err := w.Write(line); err != nil {
+		if len(line) >= 8<<20 {
+			return fmt.Errorf("ledger event %s exceeds 8 MiB", ev.ID)
+		}
+		dst := &regular
+		if ev.Kind == "decision" {
+			dst = &decisions
+		}
+		dst.Write(line)
+		dst.WriteByte('\n')
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	for _, batch := range []struct {
+		file string
+		data *bytes.Buffer
+	}{
+		{path, &regular}, {strings.TrimSuffix(path, ".jsonl") + decisionSuffix, &decisions},
+	} {
+		if batch.data.Len() == 0 {
+			continue
+		}
+		f, err := os.OpenFile(batch.file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
 			return err
 		}
-		if err := w.WriteByte('\n'); err != nil {
+		_, err = f.Write(batch.data.Bytes())
+		closeErr := f.Close()
+		if err != nil {
 			return err
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 	}
-	return w.Flush()
+	return nil
+}
+
+func AppendLedgerEvent(v *Vault, ev model.LedgerEvent) (model.LedgerEvent, error) {
+	if ev.TS == 0 {
+		ev.TS = model.NowUnix()
+	}
+	if ev.ID == "" {
+		ev.ID = NewEventID("ev")
+	}
+	if err := appendEvents(v, []model.LedgerEvent{ev}); err != nil {
+		return model.LedgerEvent{}, err
+	}
+	return ev, nil
+}
+
+func AppendLedgerBatch(v *Vault, events []model.LedgerEvent) error {
+	return appendEvents(v, events)
 }
 
 // LedgerFileEvent pairs an event with its source ledger file and line index.
@@ -111,7 +122,7 @@ type LedgerFileEvent struct {
 	Event   model.LedgerEvent
 }
 
-// LoadAllLedgerEvents reads all ledger/*.jsonl events sorted chronologically.
+// LoadAllLedgerEvents reads both legacy JSONL and lifecycle events sorted chronologically.
 func LoadAllLedgerEvents(v *Vault) ([]LedgerFileEvent, error) {
 	dir := filepath.Join(v.RootDir, "ledger")
 	entries, err := os.ReadDir(dir)
@@ -124,7 +135,7 @@ func LoadAllLedgerEvents(v *Vault) ([]LedgerFileEvent, error) {
 
 	var files []string
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") && !strings.HasPrefix(e.Name(), "tombstones-") {
+		if !e.IsDir() && (strings.HasSuffix(e.Name(), ".jsonl") || strings.HasSuffix(e.Name(), decisionSuffix)) && !strings.HasPrefix(e.Name(), "tombstones-") {
 			files = append(files, e.Name())
 		}
 	}
@@ -206,7 +217,7 @@ type LedgerSummary struct {
 func FoldLedger(events []LedgerFileEvent) LedgerSummary {
 	tasks := make(map[string]*TaskState)
 	var ordered []*TaskState
-	supersededDec := make(map[string]bool)
+	states := Decisions(events, model.NowUnix())
 	var rawDecs []model.LedgerEvent
 
 	for _, lfe := range events {
@@ -252,9 +263,7 @@ func FoldLedger(events []LedgerFileEvent) LedgerSummary {
 			}
 			st.UpdatedAt = ev.TS
 		case "decision":
-			if ev.Supersedes != "" {
-				supersededDec[ev.Supersedes] = true
-			}
+
 			rawDecs = append(rawDecs, ev)
 		}
 	}
@@ -286,7 +295,7 @@ func FoldLedger(events []LedgerFileEvent) LedgerSummary {
 	}
 
 	for _, d := range rawDecs {
-		if !supersededDec[d.ID] {
+		if states[d.ID].State == "active" && states[d.ID].Category == "decision" {
 			res.ActiveDecisions = append(res.ActiveDecisions, d)
 		}
 	}

@@ -1,17 +1,17 @@
-﻿package cli
+package cli
 
 import (
 	"flag"
 	"fmt"
+	"github.com/lossless-block-memory/lbm/internal/index"
+	"github.com/lossless-block-memory/lbm/internal/model"
+	"github.com/lossless-block-memory/lbm/internal/vault"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
-	"github.com/lossless-block-memory/lbm/internal/index"
-	"github.com/lossless-block-memory/lbm/internal/model"
-	"github.com/lossless-block-memory/lbm/internal/vault"
 )
 
 // ---------- 1. init ----------
@@ -111,13 +111,14 @@ func cmdInit(args []string, stdout io.Writer) error {
 // ---------- 2. brief ----------
 
 type briefOutput struct {
-	ProjectVault   string              `json:"project_vault,omitempty"`
-	GlobalIncluded bool                `json:"global_included"`
-	AlwaysPins     []model.Pin         `json:"always_pins"`
-	LookupPins     []lookupPinSummary  `json:"lookup_pins,omitempty"`
-	PinTokensEst   int                 `json:"pin_tokens_est"`
-	PinBudget      int                 `json:"pin_budget"`
-	BudgetExceeded bool                `json:"budget_exceeded"`
+	Legacy         []vault.DecisionView `json:"legacy_decisions,omitempty"`
+	ProjectVault   string               `json:"project_vault,omitempty"`
+	GlobalIncluded bool                 `json:"global_included"`
+	AlwaysPins     []model.Pin          `json:"always_pins"`
+	LookupPins     []lookupPinSummary   `json:"lookup_pins,omitempty"`
+	PinTokensEst   int                  `json:"pin_tokens_est"`
+	PinBudget      int                  `json:"pin_budget"`
+	BudgetExceeded bool                 `json:"budget_exceeded"`
 	TaskStats      *taskStatsBrief      `json:"task_stats,omitempty"`
 	Decisions      []model.LedgerEvent  `json:"decisions,omitempty"`
 	NotesTOC       []index.NoteTOCEntry `json:"notes_toc,omitempty"`
@@ -145,6 +146,7 @@ func cmdBrief(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("brief", flag.ContinueOnError)
 	var cf commonFlags
 	var projectOnly bool
+	project := fs.String("project", "", "Exact project label in the selected vault")
 	bindCommonFlags(fs, &cf)
 	fs.BoolVar(&projectOnly, "project-only", false, "Exclude Global Brain pins and stats (team isolation)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
@@ -156,6 +158,12 @@ func cmdBrief(args []string, stdout io.Writer) error {
 		return err
 	}
 
+	if err := checkProjectFlag(fs); err != nil {
+		return err
+	}
+	if *project != "" {
+		return projectBrief(v, *project, cf.asJSON, stdout)
+	}
 	var allPins []model.Pin
 	var globalVault *vault.Vault
 	includeGlobal := v.Scope == "project" && !projectOnly && v.Config.InheritGlobal
@@ -206,6 +214,13 @@ func cmdBrief(args []string, stdout io.Writer) error {
 		return err
 	}
 	lSummary := vault.FoldLedger(events)
+	states := vault.Decisions(events, model.NowUnix())
+	var legacy []vault.DecisionView
+	for _, row := range events {
+		if d := states[row.Event.ID]; d.State == "legacy" {
+			legacy = append(legacy, d)
+		}
+	}
 
 	projMap, err := index.BuildMemoryMap(v)
 	if err != nil {
@@ -221,6 +236,7 @@ func cmdBrief(args []string, stdout io.Writer) error {
 		PinBudget:      v.Config.PinTokenBudget,
 		BudgetExceeded: totalPinTokens > v.Config.PinTokenBudget,
 		Decisions:      lSummary.ActiveDecisions,
+		Legacy:         legacy,
 		ProjectMap:     projMap,
 	}
 	if lSummary.TotalTasks > 0 {
@@ -300,6 +316,12 @@ func cmdBrief(args []string, stdout io.Writer) error {
 			out.TaskStats.Done, out.TaskStats.Total, pct, out.TaskStats.Ready, out.TaskStats.Pending, out.TaskStats.Blocked, out.TaskStats.Review)
 	}
 
+	if len(out.Legacy) > 0 {
+		fmt.Fprintln(stdout, "\n## Legacy decisions (confirmation unknown)")
+		for _, d := range out.Legacy[max(0, len(out.Legacy)-10):] {
+			fmt.Fprintf(stdout, "- [%s] %s\n", d.ID, d.Summary)
+		}
+	}
 	if len(out.Decisions) > 0 {
 		fmt.Fprintln(stdout, "\n## Active Decisions")
 		start := 0
@@ -505,4 +527,3 @@ func cmdPin(args []string, stdin io.Reader, stdout io.Writer) error {
 		return fmt.Errorf("unknown pin subcommand %q (expected add|list|supersede)", sub)
 	}
 }
-

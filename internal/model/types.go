@@ -51,27 +51,35 @@ type Pin struct {
 // Record represents a lossless record stored in hot/*.jsonl or sealed packs/<ns>/*.zstpack
 type Record struct {
 	RefID         string   `json:"ref_id"`
-	Namespace     string   `json:"namespace,omitempty"`       // chat | stash | notes | kb (default inferred from source_type)
+	Namespace     string   `json:"namespace,omitempty"` // chat | stash | notes | kb (default inferred from source_type)
 	TS            int64    `json:"ts"`
-	SourceType    string   `json:"source_type"`               // chat | doc | book | table | asset | note | stash
-	SourcePath    string   `json:"source_path,omitempty"`     // original file path or relative path
-	Locator       string   `json:"locator,omitempty"`         // Sheet:9月!R12 | Page 4 | Lines 1-50
-	ExtractMethod string   `json:"extract_method,omitempty"`  // native | ocr | manual
-	ExtractConf   float64  `json:"extract_conf,omitempty"`    // 0.0 - 1.0
-	Status        string   `json:"status,omitempty"`          // ok | unreadable
-	FailReason    string   `json:"fail_reason,omitempty"`     // populated when status == unreadable
-	SessionID     string   `json:"session_id,omitempty"`      // chat group / book id / folder
-	Seq           int      `json:"seq,omitempty"`             // sequential order within session_id
-	Speakers      []string `json:"speakers,omitempty"`        // participants / entities
-	Tags          []string `json:"tags,omitempty"`            // tags
-	Summary       string   `json:"summary,omitempty"`         // compact 1-line summary
-	Content       string   `json:"content"`                   // 100% lossless content
-	AssetRefs     []string `json:"asset_refs,omitempty"`      // linked asset sha256 or ref_ids
-	ContentSHA256 string   `json:"content_sha256,omitempty"`  // integrity checksum
+	SourceType    string   `json:"source_type"`              // chat | doc | book | table | asset | note | stash
+	SourcePath    string   `json:"source_path,omitempty"`    // original file path or relative path
+	Locator       string   `json:"locator,omitempty"`        // Sheet:9月!R12 | Page 4 | Lines 1-50
+	ExtractMethod string   `json:"extract_method,omitempty"` // native | ocr | manual
+	ExtractConf   float64  `json:"extract_conf,omitempty"`   // 0.0 - 1.0
+	Status        string   `json:"status,omitempty"`         // ok | unreadable
+	FailReason    string   `json:"fail_reason,omitempty"`    // populated when status == unreadable
+	SessionID     string   `json:"session_id,omitempty"`     // chat group / book id / folder
+	Seq           int      `json:"seq,omitempty"`            // sequential order within session_id
+	Speakers      []string `json:"speakers,omitempty"`       // participants / entities
+	Tags          []string `json:"tags,omitempty"`           // tags
+	Summary       string   `json:"summary,omitempty"`        // compact 1-line summary
+	Content       string   `json:"content"`                  // 100% lossless content
+	AssetRefs     []string `json:"asset_refs,omitempty"`     // linked asset sha256 or ref_ids
+	ContentSHA256 string   `json:"content_sha256,omitempty"` // integrity checksum
 }
 
 // LedgerEvent represents an append-only event in ledger/*.jsonl
 type LedgerEvent struct {
+	Project    string         `json:"project,omitempty"`
+	Source     string         `json:"source,omitempty"`
+	Category   string         `json:"category,omitempty"`
+	Topic      string         `json:"topic,omitempty"`
+	Confirmed  bool           `json:"confirmed,omitempty"`
+	Revoke     string         `json:"revoke,omitempty"`
+	Conflicts  string         `json:"conflicts,omitempty"`
+	ExpiresAt  int64          `json:"expires_at,omitempty"`
 	ID         string         `json:"id"`
 	TS         int64          `json:"ts"`
 	Kind       string         `json:"kind"`                 // task | decision | milestone

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lossless-block-memory/lbm/internal/guard"
 	"github.com/lossless-block-memory/lbm/internal/index"
@@ -18,9 +19,9 @@ import (
 )
 
 // cmdWrap executes an underlying shell command transparently:
-// - If combined output <= threshold bytes: passes stdout/stderr through untouched with exact exit code.
-// - If combined output > threshold bytes: losslessly stores full output into lbm (fast incremental index)
-//   and prints compact head/tail preview + ref_id with exact exit code.
+//   - If combined output <= threshold bytes: passes stdout/stderr through untouched with exact exit code.
+//   - If combined output > threshold bytes: losslessly stores full output into lbm (fast incremental index)
+//     and prints compact head/tail preview + ref_id with exact exit code.
 func cmdWrap(args []string, stdout, stderr io.Writer) (int, error) {
 	fs := flag.NewFlagSet("wrap", flag.ContinueOnError)
 	var cf commonFlags
@@ -84,7 +85,7 @@ func cmdWrap(args []string, stdout, stderr io.Writer) (int, error) {
 	}
 
 	totalLen := outBuf.Len() + errBuf.Len()
-	if totalLen <= threshold {
+	if totalLen <= threshold || !utf8.Valid(outBuf.Bytes()) || !utf8.Valid(errBuf.Bytes()) {
 		// Completely transparent passthrough!
 		if outBuf.Len() > 0 {
 			_, _ = stdout.Write(outBuf.Bytes())
@@ -150,6 +151,11 @@ func cmdWrap(args []string, stdout, stderr io.Writer) (int, error) {
 		hotRel := filepath.ToSlash(filepath.Join("hot", filepath.Base(hotPath)))
 		_ = index.AppendHotRecords(v, hotRel, startIdx, []model.Record{rec})
 		triggerAsyncSeal(v)
+	} else {
+		// No record was saved. Preserve the command streams and exit status.
+		_, _ = stdout.Write(outBuf.Bytes())
+		_, _ = stderr.Write(errBuf.Bytes())
+		return exitCode, nil
 	}
 
 	// Print compact head/tail summary instead of flooding context window

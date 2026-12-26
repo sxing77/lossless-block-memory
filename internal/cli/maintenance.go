@@ -298,7 +298,8 @@ func cmdCompact(args []string, stdout io.Writer) error {
 
 	isDeleted := tombstones.IsDeleted
 	if pruneCutoff > 0 {
-		recallCounts := index.LoadRecallCounts(v)
+		recallCounts,err := index.LoadRecallCounts(v)
+ if err!=nil{return fmt.Errorf("cannot safely prune stash without recall counts: %w",err)}
 		baseDeleted := isDeleted
 		isDeleted = func(refID, recNS string, ts int64) bool {
 			if baseDeleted(refID, recNS, ts) {

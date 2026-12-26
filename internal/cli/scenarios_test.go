@@ -374,7 +374,7 @@ func TestScenario3_CrossYearChatDualBrainAndGitSync(t *testing.T) {
 	mustRunLBM(t, "", "ingest", "--scope", "global", "--jsonl", chatFile, "--seal")
 
 	// Simulate syncing to a NEW computer: delete .cache/index.sqlite completely, then run `lbm sync`
-	dbPath := filepath.Join(globalDir, ".cache", "index.sqlite")
+	dbPath := filepath.Join(globalDir, ".cache", index.IndexDBName)
 	if err := os.Remove(dbPath); err != nil {
 		t.Fatalf("failed to remove cache sqlite: %v", err)
 	}

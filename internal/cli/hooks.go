@@ -449,6 +449,10 @@ func runAutoRecall(v *vault.Vault, convID, currentSessionID, prompt, cwd string,
 			// For the top authoritative hit (notes/decision/pin) with strong match coverage and compact body
 			// (<= 450 runes), inline the full verbatim content directly to save an entire LLM tool-call round-trip!
 			isAuthoritative := h.Namespace == vault.NSNotes || h.Kind == "pin_lookup" || h.SourceType == "decision"
+			if h.SourceType == "decision" && h.DecisionState != "active" {
+				isAuthoritative = false
+				nsLabel += "/unconfirmed"
+			}
 			strongMatch := matched >= 2 || (len(qToks) == 1 && matched == 1)
 			if !prefetched && isAuthoritative && strongMatch {
 				if fullText, rerr := index.ReadContentByRef(target, h.RefID); rerr == nil {

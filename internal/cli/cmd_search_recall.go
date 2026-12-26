@@ -1,15 +1,15 @@
-﻿package cli
+package cli
 
 import (
 	"flag"
 	"fmt"
+	"github.com/lossless-block-memory/lbm/internal/index"
+	"github.com/lossless-block-memory/lbm/internal/vault"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
-	"github.com/lossless-block-memory/lbm/internal/index"
-	"github.com/lossless-block-memory/lbm/internal/vault"
 )
 
 // ---------- 6. tree (inspired by OpenViking) ----------
@@ -50,6 +50,8 @@ func cmdSearch(args []string, stdout io.Writer) error {
 	var filterQuery, nsFlag, types, speakers, tags, status, session, sinceStr, untilStr string
 	var limit int
 	var flat, exact bool
+	project := fs.String("project", "", "Exact project label")
+	history := fs.Bool("history", false, "Include inactive decision events")
 	bindCommonFlags(fs, &cf)
 	fs.StringVar(&filterQuery, "filter", "", "Secondary FTS filter expression (ANDed with query)")
 	fs.StringVar(&nsFlag, "ns", "", "Filter by namespace drawer (chat|stash|notes|kb)")
@@ -67,6 +69,9 @@ func cmdSearch(args []string, stdout io.Writer) error {
 		return err
 	}
 
+	if err := checkProjectFlag(fs); err != nil {
+		return err
+	}
 	if nsFlag != "" {
 		cleanNS, err := vault.NormalizeNamespace(nsFlag, "")
 		if err != nil {
@@ -75,7 +80,7 @@ func cmdSearch(args []string, stdout io.Writer) error {
 		nsFlag = cleanNS
 	}
 
-	opts := index.SearchOptions{
+	opts := index.SearchOptions{Project: *project, History: *history,
 		Query:     strings.Join(fs.Args(), " "),
 		Filter:    filterQuery,
 		Exact:     exact,
@@ -191,6 +196,12 @@ func printHitLine(w io.Writer, h index.SearchHit) {
 	meta := h.SourceType
 	if h.Namespace != "" && h.Namespace != h.SourceType {
 		meta = h.Namespace + "/" + h.SourceType
+	}
+	if h.Project != "" {
+		meta += " | project=" + h.Project
+	}
+	if h.DecisionState != "" {
+		meta += " | " + h.DecisionState + " | " + h.Source
 	}
 	if h.SourcePath != "" {
 		meta += " | " + h.SourcePath
@@ -360,4 +371,3 @@ func cmdRecall(args []string, stdout io.Writer) error {
 	}
 	return nil
 }
-

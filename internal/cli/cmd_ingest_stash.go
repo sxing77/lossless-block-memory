@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -31,6 +32,7 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	var conf float64
 	var isAsset, linkOnly, forceSeal, allowSecret, redact, replaceDup bool
 	var chunkBytes int
+	project := fs.String("project", "", "Exact project tag")
 
 	bindCommonFlags(fs, &cf)
 	fs.StringVar(&note, "note", "", "Ingest an inline note/text string")
@@ -66,6 +68,9 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 		return err
 	}
 
+	if err := checkProjectFlag(fs); err != nil {
+		return err
+	}
 	if nsFlag != "" {
 		validNS, err := vault.NormalizeNamespace(nsFlag, "")
 		if err != nil {
@@ -92,6 +97,10 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 		if fs.NArg() == 0 {
 			return fmt.Errorf("usage: lbm ingest --asset [--link-only] [--desc ...] <file>")
 		}
+		assetTags, err := withProjectTag(splitCSV(tags), *project)
+		if err != nil {
+			return err
+		}
 		target := fs.Arg(0)
 		cleanedOCR, err := checkSecretGuard(ocrText, allowSecret, redact)
 		if err != nil {
@@ -110,7 +119,7 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 			ExtractConf:   conf,
 			Status:        status,
 			FailReason:    failReason,
-			Tags:          splitCSV(tags),
+			Tags:          assetTags,
 			SourcePath:    sourcePath,
 		})
 		if err != nil {
@@ -150,9 +159,32 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 				continue
 			}
 			lineNo++
-			var rec model.Record
-			if err := json.Unmarshal(line, &rec); err != nil {
+			if !utf8.Valid(line) {
+				return fmt.Errorf("jsonl line %d: invalid UTF-8", lineNo)
+			}
+			// Older clients sent type/session instead of source_type/session_id.
+			var input struct {
+				model.Record
+				Type    string `json:"type"`
+				Session string `json:"session"`
+			}
+			if err := json.Unmarshal(line, &input); err != nil {
 				return fmt.Errorf("jsonl line %d: %w", lineNo, err)
+			}
+			rec := input.Record
+			if rec.SourceType == "" {
+				rec.SourceType = input.Type
+			}
+			if rec.SessionID == "" {
+				rec.SessionID = input.Session
+			}
+			if rec.SessionID == "" {
+				rec.SessionID = sessionID
+			}
+			for _, tag := range splitCSV(tags) {
+				if !slices.Contains(rec.Tags, tag) {
+					rec.Tags = append(rec.Tags, tag)
+				}
 			}
 			cleaned, err := checkSecretGuard(rec.Content, allowSecret, redact)
 			if err != nil {
@@ -266,6 +298,9 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 			// A document revision has its own neighbor range. Stable per-chunk
 			// references make replay idempotent without removing earlier revisions.
 			revision := pack.ComputeContentSHA256(fmt.Sprintf("%q/%q/%q/%q/%d/%s", sid, relPath, nsFlag, sourceType, chunkBytes, pack.ComputeContentSHA256(cleaned)))
+			if *project != "" {
+				revision = pack.ComputeContentSHA256(revision + "@" + *project)
+			}
 			sid += "@" + revision[:24]
 			chunks := splitTextChunks(cleaned, chunkBytes)
 			for idx, ch := range chunks {
@@ -327,6 +362,11 @@ func cmdIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 
 	// Assign validated namespace drawer to every record (auto-inferred when --ns omitted)
 	for i := range recs {
+		merged, err := withProjectTag(recs[i].Tags, *project)
+		if err != nil {
+			return err
+		}
+		recs[i].Tags = merged
 		if nsFlag != "" {
 			recs[i].Namespace = nsFlag
 		} else if recs[i].Namespace != "" {
@@ -626,4 +666,24 @@ func cmdStash(args []string, stdin io.Reader, stdout io.Writer) error {
 		}
 	}
 	return nil
+}
+
+func withProjectTag(tags []string, project string) ([]string, error) {
+	projectID := project
+	for _, tag := range tags {
+		if strings.Contains(tag, ",project:") {
+			return nil, fmt.Errorf("ambiguous project tag")
+		}
+		if strings.HasPrefix(tag, "project:") {
+			id := strings.TrimPrefix(tag, "project:")
+			if id == "" || strings.ContainsAny(id, ",\r\n") || strings.TrimSpace(id) != id || (projectID != "" && projectID != id) {
+				return nil, fmt.Errorf("invalid or conflicting project tag")
+			}
+			projectID = id
+		}
+	}
+	if project != "" && !slices.Contains(tags, "project:"+project) {
+		tags = append(tags, "project:"+project)
+	}
+	return tags, nil
 }

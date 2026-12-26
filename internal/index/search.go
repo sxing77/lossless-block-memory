@@ -2,6 +2,7 @@ package index
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -13,47 +14,59 @@ import (
 )
 
 type SearchOptions struct {
-	Query             string
-	RawFTSQuery       string   // optional pre-built FTS5 MATCH expression (bypasses BuildFTSQuery)
-	Filter            string   // optional secondary FTS query (ANDed with Query)
-	Exact             bool     // disable automatic ASCII prefix expansion & synonym expansion
-	Namespace         string   // optional namespace filter: chat | stash | notes | kb
-	ExcludeNamespaces []string // optional namespaces to exclude (e.g. ["stash"] in auto-recall)
-	Types             []string // source_type filter (e.g. chat, book, table, asset, ledger, decision, pin)
-	Speakers          []string // speakers filter (matches if any or all; we match ANY speaker listed if comma-separated, or exact substring)
-	Tags              []string // tag filter
+	Project               string
+	History               bool
+	Query                 string
+	RawFTSQuery           string   // optional pre-built FTS5 MATCH expression (bypasses BuildFTSQuery)
+	Filter                string   // optional secondary FTS query (ANDed with Query)
+	Exact                 bool     // disable automatic ASCII prefix expansion & synonym expansion
+	Namespace             string   // optional namespace filter: chat | stash | notes | kb
+	ExcludeNamespaces     []string // optional namespaces to exclude (e.g. ["stash"] in auto-recall)
+	Types                 []string // source_type filter (e.g. chat, book, table, asset, ledger, decision, pin)
+	Speakers              []string // speakers filter (matches if any or all; we match ANY speaker listed if comma-separated, or exact substring)
+	Tags                  []string // tag filter
 	Status                string   // ok | unreadable | "" (all)
 	Session               string   // session_id prefix/exact filter
 	ExcludeSessionID      string   // optional exact session_id to exclude (avoids self-recall echo chamber)
 	ExcludeSessionAfterTS int64    // if > 0, only exclude ExcludeSessionID records with ts >= this timestamp
 	SinceTS               int64
-	UntilTS           int64
-	Limit             int
-	Clustered         bool
+	UntilTS               int64
+	Limit                 int
+	Clustered             bool
 }
 
 type SearchHit struct {
-	RefID         string  `json:"ref_id"`
-	VaultAlias    string  `json:"vault,omitempty"`
-	Namespace     string  `json:"namespace,omitempty"`
-	Kind          string  `json:"kind"`
-	TS            int64   `json:"ts"`
-	SourceType    string  `json:"source_type"`
-	SourcePath    string  `json:"source_path,omitempty"`
-	Locator       string  `json:"locator,omitempty"`
-	ExtractMethod string  `json:"extract_method,omitempty"`
-	ExtractConf   float64 `json:"extract_conf,omitempty"`
-	Status        string  `json:"status"`
-	FailReason    string  `json:"fail_reason,omitempty"`
-	SessionID     string  `json:"session_id,omitempty"`
-	Seq           int     `json:"seq"`
-	Speakers      string  `json:"speakers,omitempty"`
-	Tags          string  `json:"tags,omitempty"`
-	Summary       string  `json:"summary,omitempty"`
-	Preview       string  `json:"preview,omitempty"`
-	ContentSHA256 string  `json:"content_sha256,omitempty"`
-	RecallCount   int     `json:"recall_count,omitempty"`
-	Score         float64 `json:"score,omitempty"`
+	Project       string   `json:"project,omitempty"`
+	Source        string   `json:"source,omitempty"`
+	DecisionState string   `json:"decision_state,omitempty"`
+	Category      string   `json:"category,omitempty"`
+	Topic         string   `json:"topic,omitempty"`
+	Evidence      []string `json:"ref_ids,omitempty"`
+	Supersedes    string   `json:"supersedes,omitempty"`
+	Revoke        string   `json:"revoke,omitempty"`
+	Conflicts     string   `json:"conflicts,omitempty"`
+	ExpiresAt     int64    `json:"expires_at,omitempty"`
+	RefID         string   `json:"ref_id"`
+	VaultAlias    string   `json:"vault,omitempty"`
+	Namespace     string   `json:"namespace,omitempty"`
+	Kind          string   `json:"kind"`
+	TS            int64    `json:"ts"`
+	SourceType    string   `json:"source_type"`
+	SourcePath    string   `json:"source_path,omitempty"`
+	Locator       string   `json:"locator,omitempty"`
+	ExtractMethod string   `json:"extract_method,omitempty"`
+	ExtractConf   float64  `json:"extract_conf,omitempty"`
+	Status        string   `json:"status"`
+	FailReason    string   `json:"fail_reason,omitempty"`
+	SessionID     string   `json:"session_id,omitempty"`
+	Seq           int      `json:"seq"`
+	Speakers      string   `json:"speakers,omitempty"`
+	Tags          string   `json:"tags,omitempty"`
+	Summary       string   `json:"summary,omitempty"`
+	Preview       string   `json:"preview,omitempty"`
+	ContentSHA256 string   `json:"content_sha256,omitempty"`
+	RecallCount   int      `json:"recall_count,omitempty"`
+	Score         float64  `json:"score,omitempty"`
 }
 
 // SearchCluster groups hits by session + date window for compact token-saving output.
@@ -192,6 +205,37 @@ func Search(v *vault.Vault, opts SearchOptions) (SearchResult, error) {
 		}
 	}
 
+	// Apply eligibility before LIMIT so inactive or foreign rows cannot crowd out hits.
+	events, err := vault.LoadAllLedgerEvents(v)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	states := vault.Decisions(events, time.Now().Unix())
+	ids := []string{}
+	for id, d := range states {
+		eligible := opts.History || d.State == "active" || d.State == "legacy"
+		if opts.Project != "" {
+			if eligible && d.Project == opts.Project {
+				ids = append(ids, id)
+			}
+		} else if !eligible {
+			ids = append(ids, id)
+		}
+	}
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	if opts.Project != "" {
+		if strings.ContainsAny(opts.Project, ",\r\n") || strings.TrimSpace(opts.Project) != opts.Project {
+			return SearchResult{}, fmt.Errorf("invalid project")
+		}
+		where = append(where, "((c.kind='ledger' AND c.ref_id IN (SELECT value FROM json_each(?))) OR (c.kind!='ledger' AND instr(','||c.tags||',',?)>0))")
+		args = append(args, string(encoded), ",project:"+opts.Project+",")
+	} else if len(ids) > 0 {
+		where = append(where, "(c.kind!='ledger' OR c.ref_id NOT IN (SELECT value FROM json_each(?)))")
+		args = append(args, string(encoded))
+	}
 	whereClause := ""
 	if len(where) > 0 {
 		whereClause = "WHERE " + strings.Join(where, " AND ")
@@ -245,6 +289,23 @@ LIMIT ?`, whereClause)
 		return SearchResult{}, err
 	}
 
+	for i := range hits {
+		h := &hits[i]
+		h.Source = h.SourceType
+		if d, ok := states[h.RefID]; ok && h.Kind == "ledger" {
+			h.Project, h.Source, h.DecisionState, h.Category, h.Topic = d.Project, d.Source, d.State, d.Category, d.Topic
+			h.Evidence, h.Supersedes, h.Revoke, h.Conflicts, h.ExpiresAt = d.RefIDs, d.Supersedes, d.Revoke, d.Conflicts, d.ExpiresAt
+		} else {
+			for _, tag := range strings.Split(h.Tags, ",") {
+				if strings.HasPrefix(tag, "project:") {
+					h.Project = strings.TrimPrefix(tag, "project:")
+					if opts.Project == "" || h.Project == opts.Project {
+						break
+					}
+				}
+			}
+		}
+	}
 	if useFTS {
 		applyAuthorityAndRecencyBoost(hits, opts.Query, time.Now().Unix())
 		sort.SliceStable(hits, func(i, j int) bool {
@@ -350,6 +411,10 @@ func deduplicateSearchHits(hits []SearchHit) []SearchHit {
 	seen := make(map[string]bool, len(hits))
 	out := make([]SearchHit, 0, len(hits))
 	for _, h := range hits {
+		if h.DecisionState != "" {
+			out = append(out, h)
+			continue
+		}
 		key := ""
 		if h.ContentSHA256 != "" {
 			key = "sha:" + h.ContentSHA256
@@ -359,6 +424,7 @@ func deduplicateSearchHits(hits []SearchHit) []SearchHit {
 			key = "sum:" + strings.TrimSpace(h.Summary)
 		}
 		if key != "" {
+			key = h.Project + "\x00" + key
 			if seen[key] {
 				continue
 			}
